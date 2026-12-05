@@ -396,6 +396,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let cfg = EngineConfig {
         include_loopback,
         listening: cli.listening,
+        inspect_binds: gui,
         udp_idle: cli.udp_idle.max(1) * TICKS_PER_SEC,
         poll_interval: poll_ms * TICKS_PER_MS,
         states: !cli.no_states,
@@ -438,7 +439,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let (engine, services, session) = (engine.clone(), services.clone(), session.clone());
         std::thread::Builder::new()
             .name("poller".into())
-            .spawn(move || poll_loop(engine, services, session, poll_ms, cli.listening))
+            .spawn(move || poll_loop(engine, services, session, poll_ms, cli.listening || gui))
             .map_err(|e| e.to_string())?
     };
 
@@ -577,7 +578,7 @@ fn poll_loop(
     services: Arc<ServiceMap>,
     session: Option<Arc<EtwSession>>,
     poll_ms: u64,
-    listening: bool,
+    inspect_binds: bool,
 ) {
     /// While ETW reports kernel-side losses, polling tightens to this interval for
     /// `DEGRADED_HOLD` so the tables cover for the events that were dropped.
@@ -602,8 +603,8 @@ fn poll_loop(
         }
         let t1 = util::now();
         let tcp_ok = iph.tcp(&mut tcp);
-        if listening {
-            let _ = iph.udp(&mut udp);
+        if inspect_binds && iph.udp(&mut udp).is_err() {
+            udp.clear();
         }
         // Snapshot *after* reading the tables: a PID whose current instance was created
         // after t1 cannot be the owner the table reported (PID reuse in between). It costs

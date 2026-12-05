@@ -489,6 +489,8 @@ mod tests {
             rx: 1 << 20,
             first_seen: now - 75 * TICKS_PER_SEC,
             last_activity: now,
+            source: crate::model::Source::Etw,
+            attribution: Attribution::Exact,
         };
         let snap = TopSnapshot {
             rows: vec![row],

@@ -9,21 +9,47 @@ use windows_sys::Win32::System::Services::{
     SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_WIN32,
 };
 
-use crate::util::from_wide_ptr;
+use crate::process::Process;
+use crate::util::{from_wide_ptr, now, FileTime};
+
+#[derive(Default)]
+struct Sample {
+    started: FileTime,
+    finished: FileTime,
+    by_pid: HashMap<u32, Arc<str>>,
+}
 
 #[derive(Default)]
 pub struct ServiceMap {
-    map: RwLock<HashMap<u32, Arc<str>>>,
+    map: RwLock<Sample>,
 }
 
 impl ServiceMap {
     pub fn get(&self, pid: u32) -> Option<Arc<str>> {
-        self.map.read().unwrap().get(&pid).cloned()
+        self.map.read().unwrap().by_pid.get(&pid).cloned()
+    }
+
+    /// The SCM reports PIDs, not process instances. Don't attach its sample to a
+    /// generation that wasn't known to span the enumeration.
+    pub fn for_instance(&self, proc: &Process) -> Option<Arc<str>> {
+        let sample = self.map.read().unwrap();
+        if proc.create_time == 0
+            || proc.create_time > sample.started
+            || proc.exit_time().is_some_and(|t| t <= sample.finished)
+        {
+            return None;
+        }
+        sample.by_pid.get(&proc.pid).cloned()
     }
 
     pub fn refresh(&self) {
-        if let Some(m) = enumerate() {
-            *self.map.write().unwrap() = m;
+        let started = now();
+        if let Some(by_pid) = enumerate() {
+            *self.map.write().unwrap() = Sample {
+                started,
+                finished: now(),
+                by_pid,
+            };
         }
     }
 }

@@ -398,6 +398,18 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   elevation; hover it for the reason ETW is off and for where settings are stored. When not elevated, *Restart as administrator* relaunches through
   UAC with the same arguments. If the window is too narrow for one row, the status moves to a
   row of its own.
+* **Port lookup** lists observed TCP listeners and UDP binds in either capture mode without
+  `--listening`. Enter a port to narrow the list and see local and remote connection matches
+  in a separate section. Shared binds show each observed owner; unresolved owners are not
+  selectable. This view does not change the connection table's export format.
+* **File lookup** accepts a full Windows file path. Select *Find holders* to query Windows
+  Restart Manager once, without interrupting capture. The result is a point-in-time list,
+  not file history or an inventory of all open handles. Holders matched to a live process
+  instance link to *Process details* and *Process flows*; unmatched holders still show their PID.
+* **Process details** open when you select a process, connection, or bind owner. The pane
+  separates the observed parent chain from Windows service evidence and shows the observation
+  source and attribution for a selected connection. *Process flows* returns to the connection
+  table scoped to that process instance; the table's other filters still apply.
 * **Process tree** (left, at least 220 px wide). *All / User / System* scopes the tree **and**
   the table by the account a process runs as. *User* means the current user's SID; *System*
   covers SYSTEM, LOCAL/NETWORK SERVICE and the per-service, DWM and font-driver accounts. When

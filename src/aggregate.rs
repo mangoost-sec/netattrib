@@ -39,6 +39,7 @@ const MAX_DNS_NAMES_PER_EXE: usize = 1024;
 pub struct EngineConfig {
     pub include_loopback: bool,
     pub listening: bool,
+    pub inspect_binds: bool,
     pub udp_idle: u64,
     pub poll_interval: u64,
     pub states: bool,
@@ -66,6 +67,7 @@ struct Flow {
     dir: Direction,
     first_seen: FileTime,
     last_activity: FileTime,
+    last_poll_at: FileTime,
     tx: u64,
     rx: u64,
     retrans: u32,
@@ -77,6 +79,12 @@ struct Flow {
     /// held back so ETW can still deliver its Disconnect and final byte counts.
     missing_since: Option<FileTime>,
     poll_gen: u64,
+}
+
+impl Flow {
+    fn last_observed(&self) -> FileTime {
+        self.last_activity.max(self.last_poll_at)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -114,8 +122,7 @@ struct Pending {
 }
 
 struct Listener {
-    pid: u32,
-    proc: Arc<Process>,
+    proc: Option<Arc<Process>>,
     poll_gen: u64,
 }
 
@@ -126,7 +133,7 @@ pub struct State {
     exes: Vec<ExeStats>,
     exe_index: HashMap<String, usize>,
     listen_ports: HashSet<u16>,
-    listeners: HashMap<(Proto, SocketAddr), Listener>,
+    listeners: HashMap<(Proto, SocketAddr, u32), Listener>,
     pending: HashMap<FlowKey, Pending>,
     poll_gen: u64,
     first_poll_done: bool,
@@ -282,14 +289,19 @@ impl Engine {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = &self.cfg;
         let now = crate::util::now();
-        let listener_known =
-            |k: (Proto, SocketAddr), pid: u32| st.listeners.get(&k).is_some_and(|l| l.pid == pid);
+        let inspect_binds = cfg.listening || cfg.inspect_binds;
+        let listener_known = |proto, local, pid| {
+            st.listeners
+                .get(&(proto, local, pid))
+                .and_then(|l| l.proc.as_ref())
+                .is_some_and(|p| p.is_alive())
+        };
         tcp.iter().any(|r| {
             if r.pid == 0 {
                 return false;
             }
             if r.state == ConnState::Listen {
-                return cfg.listening && !listener_known((Proto::Tcp, r.local), r.pid);
+                return inspect_binds && !listener_known(Proto::Tcp, r.local, r.pid);
             }
             if !cfg.include_loopback && (r.remote.ip().is_loopback() || r.local.ip().is_loopback())
             {
@@ -300,11 +312,15 @@ impl Engine {
                 local: r.local,
                 remote: r.remote,
             };
-            !st.flows.contains_key(&key) && !st.tombstone_suppresses(&key, r.state, now)
-        }) || (cfg.listening
+            if let Some(f) = st.flows.get(&key) {
+                tcp_can_reopen(r.state) && (f.proc.pid != r.pid || !f.proc.is_alive())
+            } else {
+                !st.tombstone_suppresses(&key, r.state, now)
+            }
+        }) || (inspect_binds
             && udp
                 .iter()
-                .any(|r| !listener_known((Proto::Udp, r.local), r.pid)))
+                .any(|r| r.pid != 0 && !listener_known(Proto::Udp, r.local, r.pid)))
     }
 
     /// `t1` must be the time the tables were read (before any process snapshot) so PID
@@ -337,10 +353,20 @@ impl Engine {
         st.snapshot(opts)
     }
 
-    /// Live processes (one generation per PID), for the GUI process tree.
-    pub fn processes(&self) -> Vec<Arc<Process>> {
+    /// Process instances and current bindings, sampled together for the GUI.
+    pub fn process_context(&self) -> (Vec<Arc<Process>>, Vec<BindOwner>) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.procs.alive()
+        let binds = st
+            .listeners
+            .iter()
+            .map(|(&(proto, local, pid), l)| BindOwner {
+                proto,
+                local,
+                pid,
+                proc: l.proc.clone(),
+            })
+            .collect();
+        (st.procs.generations(), binds)
     }
 }
 
@@ -356,11 +382,7 @@ impl State {
         let Some(&t) = self.tombstones.get(key) else {
             return false;
         };
-        let reopening = matches!(
-            state,
-            ConnState::SynSent | ConnState::SynRcvd | ConnState::Established
-        );
-        !reopening || now.saturating_sub(t) < TOMBSTONE_POLL_GUARD
+        !tcp_can_reopen(state) || now.saturating_sub(t) < TOMBSTONE_POLL_GUARD
     }
 
     fn exe_for(&mut self, p: &Arc<Process>, ts: FileTime) -> usize {
@@ -390,6 +412,30 @@ impl State {
     }
 
     fn net(&mut self, ev: NetEvent, cfg: &EngineConfig, dns: &Dns, c: &Counters, out: &mut Outbox) {
+        let owner = (ev.pid != 0)
+            .then(|| self.procs.lookup(ev.pid, ev.ts))
+            .flatten();
+        if let Some(f) = self.flows.get(&ev.key) {
+            let owner_changed = ev.pid != 0
+                && (ev.pid != f.proc.pid
+                    || owner
+                        .as_ref()
+                        .is_some_and(|p| p.create_time != f.proc.create_time));
+            if owner_changed {
+                // A disconnect proves nothing about the current owner. Other mismatched
+                // events must be newer than our last observation before they can replace it.
+                if ev.op == NetOp::Disconnect || ev.ts <= f.last_observed() {
+                    return;
+                }
+                self.replace_flow(ev.key, ev.ts, out);
+            } else if (ev.pid == 0 && ev.ts < f.first_seen)
+                || (ev.pid != 0
+                    && (owner.is_none()
+                        || (ev.op == NetOp::Disconnect && ev.ts < f.proc.create_time)))
+            {
+                return;
+            }
+        }
         if let Some(f) = self.flows.get_mut(&ev.key) {
             promote(f, &ev);
             if ev.op == NetOp::Disconnect {
@@ -419,10 +465,12 @@ impl State {
             return;
         }
         if let Some(p) = self.pending.get_mut(&ev.key) {
-            match ev.op {
-                NetOp::Send => p.tx += ev.size as u64,
-                NetOp::Recv => p.rx += ev.size as u64,
-                _ => {}
+            if p.first.pid == ev.pid {
+                match ev.op {
+                    NetOp::Send => p.tx += ev.size as u64,
+                    NetOp::Recv => p.rx += ev.size as u64,
+                    _ => {}
+                }
             }
             return;
         }
@@ -443,7 +491,7 @@ impl State {
             c.unattributed.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        match self.procs.lookup(ev.pid, ev.ts) {
+        match owner {
             Some(p) => self.open_from_etw(ev, p, Attribution::Exact, 0, 0, cfg, dns, out),
             None => {
                 if self.pending.len() >= MAX_PENDING {
@@ -599,6 +647,7 @@ impl State {
             dir,
             first_seen: ts,
             last_activity: ts,
+            last_poll_at: 0,
             tx: 0,
             rx: 0,
             retrans: 0,
@@ -657,6 +706,12 @@ impl State {
         }
     }
 
+    fn replace_flow(&mut self, key: FlowKey, ts: FileTime, out: &mut Outbox) {
+        self.close(key, ts, CloseReason::Gone, out);
+        // The successor is already observed; this isn't a teardown echo.
+        self.tombstones.remove(&key);
+    }
+
     fn poll(
         &mut self,
         tcp: &[TcpRow],
@@ -683,8 +738,8 @@ impl State {
 
         for r in tcp {
             if r.state == ConnState::Listen {
-                if cfg.listening {
-                    self.listener_seen(Proto::Tcp, r.local, r.pid, gen, t1, out);
+                if cfg.listening || cfg.inspect_binds {
+                    self.listener_seen(Proto::Tcp, r.local, r.pid, t1, cfg, out);
                 }
                 continue;
             }
@@ -697,8 +752,30 @@ impl State {
                 local: r.local,
                 remote: r.remote,
             };
+            if let Some(f) = self.flows.get(&key) {
+                let owner_changed = r.pid != 0
+                    && (r.pid != f.proc.pid
+                        || self.procs.lookup(r.pid, t1).is_some_and(|p| {
+                            p.attribution != Attribution::Exited
+                                && p.create_time <= t1
+                                && p.exit_time().is_none_or(|exit| exit > t1)
+                                && p.create_time != f.proc.create_time
+                        }));
+                // A poll can race with ETW delivery. An older sample without a
+                // matching owner can't replace or update the current flow.
+                if (owner_changed || r.pid == 0) && t1 < f.last_observed() {
+                    continue;
+                }
+                if owner_changed {
+                    if !tcp_can_reopen(r.state) {
+                        continue;
+                    }
+                    self.replace_flow(key, t1, out);
+                }
+            }
             if let Some(f) = self.flows.get_mut(&key) {
                 f.poll_gen = gen;
+                f.last_poll_at = t1;
                 f.missing_since = None;
                 if f.state != r.state {
                     f.state = r.state;
@@ -747,6 +824,7 @@ impl State {
             );
             if let Some(f) = self.flows.get_mut(&key) {
                 f.poll_gen = gen;
+                f.last_poll_at = t1;
             }
         }
 
@@ -759,6 +837,7 @@ impl State {
             .filter(|(k, f)| {
                 k.proto == Proto::Tcp
                     && f.poll_gen != gen
+                    && t1 >= f.last_observed()
                     && (f.poll_gen != 0 || t1.saturating_sub(f.last_activity) > grace)
             })
             .map(|(k, _)| *k)
@@ -775,26 +854,22 @@ impl State {
             }
         }
 
-        if cfg.listening {
+        if cfg.listening || cfg.inspect_binds {
             for r in udp {
                 if !cfg.include_loopback && r.local.ip().is_loopback() {
                     continue;
                 }
-                self.listener_seen(Proto::Udp, r.local, r.pid, gen, t1, out);
+                self.listener_seen(Proto::Udp, r.local, r.pid, t1, cfg, out);
             }
-            let stale: Vec<(Proto, SocketAddr)> = self
-                .listeners
-                .iter()
-                .filter(|(_, l)| l.poll_gen != gen)
-                .map(|(k, _)| *k)
-                .collect();
-            for k in stale {
-                if let Some(l) = self.listeners.remove(&k) {
-                    if l.proc.included {
-                        out.push(listener_record(k, &l, t1, EventKind::Close));
-                    }
+            self.listeners.retain(|&(proto, local, _), l| {
+                if l.poll_gen == gen {
+                    return true;
                 }
-            }
+                if let Some(p) = l.proc.as_ref().filter(|p| cfg.listening && p.included) {
+                    out.push(listener_record(proto, local, p, t1, EventKind::Close));
+                }
+                false
+            });
         }
         self.first_poll_done = true;
     }
@@ -804,27 +879,33 @@ impl State {
         proto: Proto,
         local: SocketAddr,
         pid: u32,
-        gen: u64,
         ts: FileTime,
+        cfg: &EngineConfig,
         out: &mut Outbox,
     ) {
-        let k = (proto, local);
-        if let Some(l) = self.listeners.get_mut(&k) {
-            if l.pid == pid {
-                l.poll_gen = gen;
-                return;
+        let k = (proto, local, pid);
+        let proc = (pid != 0).then(|| self.procs.resolve(pid, ts)).filter(|p| {
+            p.create_time != 0
+                && p.create_time <= ts
+                && p.exit_time().is_none_or(|exit| exit > ts)
+                && p.attribution != Attribution::Exited
+        });
+        let l = self.listeners.entry(k).or_insert(Listener {
+            proc: None,
+            poll_gen: 0,
+        });
+        let changed =
+            l.proc.as_deref().map(|p| p.create_time) != proc.as_deref().map(|p| p.create_time);
+        l.poll_gen = self.poll_gen;
+        let previous = std::mem::replace(&mut l.proc, proc);
+        if changed && cfg.listening {
+            if let Some(p) = previous.as_ref().filter(|p| p.included) {
+                out.push(listener_record(proto, local, p, ts, EventKind::Close));
+            }
+            if let Some(p) = l.proc.as_ref().filter(|p| p.included) {
+                out.push(listener_record(proto, local, p, ts, EventKind::Listen));
             }
         }
-        let proc = self.procs.resolve(pid, ts);
-        let l = Listener {
-            pid,
-            proc,
-            poll_gen: gen,
-        };
-        if l.proc.included {
-            out.push(listener_record(k, &l, ts, EventKind::Listen));
-        }
-        self.listeners.insert(k, l);
     }
 
     fn tick(&mut self, now: FileTime, cfg: &EngineConfig, dns: &Dns, out: &mut Outbox) {
@@ -879,6 +960,13 @@ impl State {
             self.procs.gc(now);
         }
     }
+}
+
+fn tcp_can_reopen(state: ConnState) -> bool {
+    matches!(
+        state,
+        ConnState::SynSent | ConnState::SynRcvd | ConnState::Established
+    )
 }
 
 /// An ETW event for a flow first found by a table poll proves ETW observed the socket:
@@ -976,12 +1064,17 @@ fn record(
     }
 }
 
-fn listener_record(k: (Proto, SocketAddr), l: &Listener, ts: FileTime, kind: EventKind) -> Record {
-    let (proto, local) = k;
+fn listener_record(
+    proto: Proto,
+    local: SocketAddr,
+    proc: &Arc<Process>,
+    ts: FileTime,
+    kind: EventKind,
+) -> Record {
     Record {
         ts,
         kind,
-        proc: l.proc.clone(),
+        proc: proc.clone(),
         key: FlowKey {
             proto,
             local,
@@ -1000,7 +1093,7 @@ fn listener_record(k: (Proto, SocketAddr), l: &Listener, ts: FileTime, kind: Eve
         retransmits: 0,
         duration: 0,
         source: Source::Poll,
-        attribution: l.proc.attribution,
+        attribution: proc.attribution,
         reason: (kind == EventKind::Close).then_some(CloseReason::Gone),
         dns: None,
     }
@@ -1055,6 +1148,13 @@ pub struct TopRow {
     pub last_seen: FileTime,
 }
 
+pub struct BindOwner {
+    pub proto: Proto,
+    pub local: SocketAddr,
+    pub pid: u32,
+    pub proc: Option<Arc<Process>>,
+}
+
 pub struct LiveConn {
     pub proc: Arc<Process>,
     pub key: FlowKey,
@@ -1064,6 +1164,8 @@ pub struct LiveConn {
     pub rx: u64,
     pub first_seen: FileTime,
     pub last_activity: FileTime,
+    pub source: Source,
+    pub attribution: Attribution,
 }
 
 pub struct TopSnapshot {
@@ -1156,6 +1258,8 @@ impl State {
                 rx: f.rx,
                 first_seen: f.first_seen,
                 last_activity: f.last_activity,
+                source: f.source,
+                attribution: f.attribution,
             })
             .collect();
         let live_total = live.len();
@@ -1205,6 +1309,7 @@ mod tests {
         let cfg = EngineConfig {
             include_loopback: false,
             listening: false,
+            inspect_binds: false,
             udp_idle: 60 * S,
             poll_interval: S,
             states: true,
@@ -1234,6 +1339,52 @@ mod tests {
 
     fn drain(rx: &Receiver<Record>) -> Vec<Record> {
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn gui_binds_keep_all_owners_and_refresh_reused_pids_in_both_modes() {
+        for etw in [false, true] {
+            let (mut e, rx) = engine_with(Filter::default(), etw);
+            e.cfg.inspect_binds = true;
+            let local = "0.0.0.0:5353".parse().unwrap();
+            let tcp = [TcpRow {
+                local,
+                remote: unspecified(true),
+                state: ConnState::Listen,
+                pid: 0,
+            }];
+            let udp = [100, 200, 200].map(|pid| UdpRow { local, pid });
+            e.on_poll(&tcp, &udp, 2 * S);
+            let (_, binds) = e.process_context();
+            assert_eq!(binds.len(), 3);
+            assert!(binds.iter().any(|b| b.pid == 0 && b.proc.is_none()));
+            let old = binds
+                .iter()
+                .find(|b| b.pid == 100)
+                .unwrap()
+                .proc
+                .as_ref()
+                .unwrap();
+            assert_eq!(old.create_time, S);
+            e.on_process_start(Seed {
+                pid: 100,
+                ppid: 1,
+                create_time: 3 * S,
+                session_id: 1,
+                name: "replacement.exe".into(),
+                path: String::new(),
+                attribution: Attribution::Exact,
+                exit_time: None,
+            });
+            e.on_poll(&[], &udp[..1], 4 * S);
+            let (_, binds) = e.process_context();
+            assert_eq!(binds.len(), 1);
+            assert_eq!(binds[0].proc.as_ref().unwrap().create_time, 3 * S);
+            assert!(
+                drain(&rx).is_empty(),
+                "GUI discovery must not enable --listening output"
+            );
+        }
     }
 
     #[test]
@@ -1352,6 +1503,121 @@ mod tests {
             state,
             pid,
         }
+    }
+
+    #[test]
+    fn etw_replaces_tuple_owner_without_counting_delayed_events_on_the_new_flow() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("198.18.0.17:80", 24351);
+        e.on_net(ev(100, NetOp::Connect, k, 0, 2 * S));
+        e.on_net(ev(100, NetOp::Send, k, 31, 3 * S));
+        // The new owner's first observed event can be data if its Connect was lost.
+        e.on_net(ev(200, NetOp::Send, k, 17, 5 * S));
+        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 4 * S);
+        e.on_net(ev(100, NetOp::Recv, k, 90, 4 * S));
+        e.on_net(ev(100, NetOp::Disconnect, k, 0, 6 * S));
+        e.on_net(ev(200, NetOp::Disconnect, k, 0, 7 * S));
+
+        let records = drain(&rx);
+        assert_eq!(records.len(), 4);
+        let old_close = &records[1];
+        assert_eq!(old_close.reason, Some(CloseReason::Gone));
+        assert_eq!((old_close.proc.pid, old_close.bytes_sent), (100, 31));
+        assert_eq!(records[2].kind, EventKind::Open);
+        assert_eq!(records[2].proc.pid, 200);
+        let new_close = &records[3];
+        assert_eq!(new_close.reason, Some(CloseReason::Disconnect));
+        assert_eq!(
+            (
+                new_close.proc.pid,
+                new_close.bytes_sent,
+                new_close.bytes_recv,
+                new_close.ts
+            ),
+            (200, 17, 0, 7 * S)
+        );
+    }
+
+    #[test]
+    fn poll_or_etw_replaces_a_recycled_pid_on_the_same_tuple() {
+        for polled in [false, true] {
+            let (e, rx) = engine_with(Filter::default(), true);
+            let k = key("198.18.0.17:80", 24352);
+            let established = row(k, ConnState::Established, 100);
+            e.on_net(ev(100, NetOp::Connect, k, 0, 2 * S));
+            e.on_net(ev(100, NetOp::Send, k, 31, 3 * S));
+            e.on_poll(&[established], &[], 4 * S);
+            e.on_process_start(Seed {
+                pid: 100,
+                ppid: 1,
+                create_time: 5 * S,
+                session_id: 1,
+                name: "replacement.exe".into(),
+                path: String::new(),
+                attribution: Attribution::Exact,
+                exit_time: None,
+            });
+            let connect = ev(100, NetOp::Connect, k, 0, 6 * S);
+            if polled {
+                e.on_poll(&[established], &[], 7 * S);
+                let records = drain(&rx);
+                assert_eq!(records.len(), 2, "only the old owner's open and close");
+                assert_eq!(records[1].reason, Some(CloseReason::Gone));
+                assert_eq!(
+                    (records[1].proc.create_time, records[1].bytes_sent),
+                    (S, 31)
+                );
+            }
+            // Even before the poll's timestamp, ETW can still confirm the matching owner.
+            e.on_net(connect);
+            e.on_net(ev(100, NetOp::Disconnect, k, 0, 5 * S - 1));
+            e.on_net(ev(100, NetOp::Disconnect, k, 0, 4 * S));
+            e.on_net(ev(100, NetOp::Disconnect, k, 0, 8 * S));
+
+            let records = drain(&rx);
+            assert_eq!(records.len(), if polled { 2 } else { 4 });
+            if !polled {
+                assert_eq!(records[1].reason, Some(CloseReason::Gone));
+                assert_eq!(
+                    (records[1].proc.create_time, records[1].bytes_sent),
+                    (S, 31)
+                );
+            }
+            let new_records = &records[records.len() - 2..];
+            assert_eq!(new_records[0].kind, EventKind::Open);
+            assert_eq!(new_records[0].proc.create_time, 5 * S);
+            assert_eq!(new_records[0].ts, connect.ts);
+            assert_eq!(new_records[1].reason, Some(CloseReason::Disconnect));
+            assert_eq!(
+                (new_records[1].proc.create_time, new_records[1].bytes_sent),
+                (5 * S, 0)
+            );
+            assert_eq!(new_records[1].ts, 8 * S);
+        }
+    }
+
+    #[test]
+    fn ownerless_terminal_row_updates_state_without_replacing_owner() {
+        let (e, rx) = engine(Filter::default());
+        let k = key("198.18.0.17:80", 24353);
+        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 2 * S);
+        let replacement = row(k, ConnState::Established, 200);
+        assert!(e.has_unknown_rows(&[replacement], &[]));
+        e.on_poll(&[replacement], &[], 3 * S);
+        e.on_poll(&[row(k, ConnState::TimeWait, 0)], &[], 4 * S);
+        e.on_poll(&[], &[], 5 * S);
+
+        let records = drain(&rx);
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[1].reason, Some(CloseReason::Gone));
+        assert_eq!(records[1].proc.pid, 100);
+        assert_eq!(records[2].kind, EventKind::Open);
+        assert_eq!(records[2].proc.pid, 200);
+        assert_eq!(records[3].kind, EventKind::State);
+        assert_eq!(records[3].state, ConnState::TimeWait);
+        assert_eq!(records[3].proc.pid, 200);
+        assert_eq!(records[4].reason, Some(CloseReason::Gone));
+        assert_eq!(records[4].proc.pid, 200);
     }
 
     #[test]

@@ -17,6 +17,8 @@
 
 mod autofilter;
 mod export;
+mod file_lookup;
+mod inspect;
 mod native;
 mod settings;
 mod snapshot;
@@ -249,6 +251,7 @@ struct RowsKey {
     hide_noise: bool,
     scope: Scope,
     selected: Option<Ident>,
+    include_descendants: bool,
     /// Bumped on every change to a column filter.
     filters_version: u64,
     sort: Col,
@@ -278,6 +281,7 @@ enum NodeAction {
 struct RowRef {
     key: FlowKey,
     proc: Ident,
+    first_seen: crate::util::FileTime,
     closed: bool,
 }
 
@@ -286,12 +290,27 @@ impl RowRef {
         RowRef {
             key: c.key,
             proc: ident(&c.proc),
+            first_seen: c.first_seen,
             closed: c.closed.is_some(),
         }
     }
 
     fn find<'a>(&self, snap: &'a Snapshot) -> Option<&'a Conn> {
         snap.conns.iter().find(|c| RowRef::of(c) == *self)
+    }
+
+    fn inspect<'a>(&self, snap: &'a Snapshot) -> Option<&'a Conn> {
+        self.find(snap).or_else(|| {
+            if self.closed {
+                None
+            } else {
+                Self {
+                    closed: true,
+                    ..self.clone()
+                }
+                .find(snap)
+            }
+        })
     }
 }
 
@@ -314,6 +333,11 @@ struct App {
     scope: Scope,
     /// Tree selection: the table shows this process and its descendants.
     selected: Option<Ident>,
+    include_descendants: bool,
+    center_view: CenterView,
+    port_query: String,
+    file_lookup: file_lookup::FileLookup,
+    inspected_flow: Option<RowRef>,
     collapsed: HashSet<Ident>,
     sort: Col,
     descending: bool,
@@ -391,6 +415,11 @@ impl App {
             network_only: saved.network_only,
             scope: saved.scope,
             selected: None,
+            include_descendants: true,
+            center_view: CenterView::Connections,
+            port_query: String::new(),
+            file_lookup: file_lookup::FileLookup::default(),
+            inspected_flow: None,
             collapsed: HashSet::new(),
             sort: Col::Process,
             descending: false,
@@ -582,6 +611,7 @@ impl App {
             hide_noise: self.hide_noise,
             scope: self.scope,
             selected: self.selected,
+            include_descendants: self.include_descendants,
             filters_version: self.filters_version,
             sort: self.sort,
             descending: self.descending,
@@ -939,7 +969,7 @@ impl App {
                 }
 
                 let active = self.active[i];
-                let mut text = RichText::new(format!("{}  {}", p.name, p.pid));
+                let mut text = RichText::new(format!("{}  {}", p.name, p.pid)).monospace();
                 if active > 0 {
                     text = text.strong().color(good);
                 } else if !p.is_alive() {
@@ -957,6 +987,7 @@ impl App {
                     .on_hover_ui(|ui| process_tooltip(ui, node));
                 if resp.clicked() {
                     self.selected = if selected { None } else { Some(id) };
+                    self.inspected_flow = None;
                 }
                 resp.context_menu(|ui| action = process_menu(ui, p));
                 if self.external[i] > 0 {
@@ -1105,7 +1136,7 @@ impl App {
                     };
                     let num = |ui: &mut egui::Ui, s: &str| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(egui::Label::new(styled(s)).selectable(false));
+                            ui.add(egui::Label::new(styled(s).monospace()).selectable(false));
                         });
                     };
                     let bytes = |n: u64| bytes_text(self.bytes_known(c), n);
@@ -1122,10 +1153,10 @@ impl App {
                     });
                     row.col(|ui| num(ui, &c.proc.pid.to_string()));
                     row.col(|ui| {
-                        cell(ui, styled(&c.local));
+                        cell(ui, styled(&c.local).monospace());
                     });
                     row.col(|ui| {
-                        cell(ui, styled(&c.remote));
+                        cell(ui, styled(&c.remote).monospace());
                     });
                     row.col(|ui| match (&c.domain, &c.link) {
                         (Some((name, src)), _) => {
@@ -1173,17 +1204,21 @@ impl App {
                     row.col(|ui| num(ui, &bytes(c.rx)));
 
                     let resp = row.response();
+                    if resp.clicked() {
+                        self.selected = Some(ident(&c.proc));
+                        self.inspected_flow = Some(RowRef::of(c));
+                    }
                     if resp.secondary_clicked() {
                         menu_target = Some(RowRef::of(c));
                     }
                     resp.context_menu(|ui| {
                         // The table re-sorts every second, so the row under an open menu can
                         // change: act on the connection that was right-clicked.
-                        let target = menu_target
-                            .as_ref()
-                            .and_then(|r| r.find(&snap))
-                            .unwrap_or(c);
-                        action = self.row_menu(ui, target);
+                        if let Some(target) = menu_target.as_ref().and_then(|r| r.find(&snap)) {
+                            action = self.row_menu(ui, target);
+                        } else {
+                            ui.label("Connection no longer available");
+                        }
                     });
                 });
             });
@@ -1230,7 +1265,10 @@ impl App {
         }
         match action {
             Some(RowAction::Copy(text)) => ui.ctx().copy_text(text),
-            Some(RowAction::Select(id)) => self.selected = Some(id),
+            Some(RowAction::Select(id)) => {
+                self.selected = Some(id);
+                self.inspected_flow = None;
+            }
             Some(RowAction::OpenUrl(url)) => self.open_url(&url),
             Some(RowAction::CloseTcp {
                 local,
@@ -1388,17 +1426,23 @@ impl App {
     /// Fit to contents: the widest of the column's title and its text in every row the table
     /// shows (after filters, not only those on screen), in the table's font.
     fn fit_width(&self, ui: &egui::Ui, col: Col) -> f32 {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let measure = |text: String| {
+        let measure = |text: String, style: egui::TextStyle| {
             ui.painter()
-                .layout_no_wrap(text, font.clone(), Color32::WHITE)
+                .layout_no_wrap(text, style.resolve(ui.style()), Color32::WHITE)
                 .size()
                 .x
         };
         let (_, title, _, min) = COLUMNS[column_index(col)];
         // The header also holds the sort arrow and the filter button; flagged processes carry a
         // warning icon.
-        let header = measure(title.to_string()) + 2.0 * (ui.spacing().icon_width_inner + 2.0);
+        let header = measure(title.to_string(), egui::TextStyle::Body)
+            + 2.0 * (ui.spacing().icon_width_inner + 2.0);
+        let cell_style = match col {
+            Col::Pid | Col::Local | Col::Remote | Col::Sent | Col::Recv => {
+                egui::TextStyle::Monospace
+            }
+            _ => egui::TextStyle::Body,
+        };
         let icon =
             ui.text_style_height(&egui::TextStyle::Body) * 0.85 + ui.spacing().item_spacing.x;
         let widest = self
@@ -1409,7 +1453,8 @@ impl App {
                 let flagged = col == Col::Process
                     && is_public(c.key.remote.ip())
                     && untrusted(&c.proc).is_some();
-                measure(cell_text(c, col, self.bytes_known(c))) + if flagged { icon } else { 0.0 }
+                measure(cell_text(c, col, self.bytes_known(c)), cell_style.clone())
+                    + if flagged { icon } else { 0.0 }
             })
             .fold(header, f32::max);
         fit(widest, min)
@@ -1431,6 +1476,13 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CenterView {
+    Connections,
+    Ports,
+    Files,
+}
+
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings().save(storage);
@@ -1448,7 +1500,69 @@ impl eframe::App for App {
             .default_size(280.0)
             .size_range(TREE_MIN_WIDTH..=640.0)
             .show(ui, |ui| self.process_tree(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| self.connection_table(ui));
+        if let Some(i) = self
+            .selected
+            .and_then(|id| self.snap.index.get(&id).copied())
+        {
+            egui::Panel::right("process-details")
+                .default_size(280.0)
+                .size_range(220.0..=560.0)
+                .show(ui, |ui| {
+                    let flow = self
+                        .inspected_flow
+                        .as_ref()
+                        .and_then(|r| r.inspect(&self.snap));
+                    match inspect::details(ui, &self.snap, i, flow) {
+                        inspect::DetailAction::None => {}
+                        inspect::DetailAction::Close => {
+                            self.selected = None;
+                            self.inspected_flow = None;
+                        }
+                        inspect::DetailAction::Flows => {
+                            self.center_view = CenterView::Connections;
+                            self.include_descendants = false;
+                        }
+                    }
+                });
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::Connections,
+                    "Connections",
+                );
+                ui.selectable_value(&mut self.center_view, CenterView::Ports, "Port lookup");
+                ui.selectable_value(&mut self.center_view, CenterView::Files, "File lookup");
+                if self.center_view == CenterView::Connections && self.selected.is_some() {
+                    ui.checkbox(&mut self.include_descendants, "Include descendants");
+                }
+            });
+            ui.separator();
+            match self.center_view {
+                CenterView::Connections => self.connection_table(ui),
+                CenterView::Ports => {
+                    if let Some((id, flow)) = inspect::ports(ui, &self.snap, &mut self.port_query) {
+                        self.selected = Some(id);
+                        self.inspected_flow = flow;
+                    }
+                }
+                CenterView::Files => {
+                    if let Some(action) = self.file_lookup.show(ui, &self.snap) {
+                        let id = match action {
+                            file_lookup::Action::Details(id) => id,
+                            file_lookup::Action::Flows(id) => {
+                                self.center_view = CenterView::Connections;
+                                self.include_descendants = false;
+                                id
+                            }
+                        };
+                        self.selected = Some(id);
+                        self.inspected_flow = None;
+                    }
+                }
+            }
+        });
         self.confirm_terminate(ui.ctx());
         if std::mem::take(&mut self.restart) {
             self.restart_elevated(ui.ctx(), frame);
@@ -1876,7 +1990,9 @@ fn shown_rows(
         let mut stack = vec![root];
         while let Some(i) = stack.pop() {
             inside[i] = true;
-            stack.extend(&snap.procs[i].children);
+            if k.include_descendants {
+                stack.extend(&snap.procs[i].children);
+            }
         }
         inside
     });
@@ -2272,12 +2388,35 @@ mod tests {
         (snap, procs)
     }
 
+    #[test]
+    fn file_holders_only_link_to_the_exact_live_process_instance() {
+        let (snap, procs) = fixture();
+        let proc = &procs[0];
+        let mut holder = crate::process::restart_manager::Holder {
+            pid: proc.pid,
+            create_time: proc.create_time,
+            name: String::new(),
+        };
+        assert_eq!(
+            file_lookup::live_instance(&snap, &holder),
+            Some(snapshot::ident(proc))
+        );
+        holder.create_time += 1;
+        assert_eq!(file_lookup::live_instance(&snap, &holder), None);
+        holder.create_time = 0;
+        assert_eq!(file_lookup::live_instance(&snap, &holder), None);
+        holder.create_time = proc.create_time;
+        proc.mark_exited(proc.create_time + 2);
+        assert_eq!(file_lookup::live_instance(&snap, &holder), None);
+    }
+
     fn view() -> RowsKey {
         RowsKey {
             seq: 1,
             hide_noise: true,
             scope: Scope::All,
             selected: None,
+            include_descendants: true,
             filters_version: 0,
             sort: Col::Process,
             descending: false,
@@ -2353,6 +2492,13 @@ mod tests {
             ..view()
         };
         assert_eq!(rows(&snap, selected), ["curl.exe 198.18.0.17:443"]);
+        let instance_only = RowsKey {
+            selected: Some(ident(pwsh)),
+            include_descendants: false,
+            hide_noise: false,
+            ..view()
+        };
+        assert_eq!(rows(&snap, instance_only), ["pwsh.exe 224.0.0.251:5353"]);
         let by_sent = RowsKey {
             sort: Col::Sent,
             descending: true,
@@ -2369,6 +2515,17 @@ mod tests {
             word_proxy.link.as_ref().unwrap().label(),
             "via xray.exe (50)"
         );
+    }
+
+    #[test]
+    fn inspected_flow_follows_close_but_not_tuple_reuse() {
+        let (mut snap, _) = fixture();
+        let original = RowRef::of(&snap.conns[0]);
+        snap.conns[0].closed = Some(10);
+        assert_eq!(original.inspect(&snap).unwrap().closed, Some(10));
+        snap.conns[0].closed = None;
+        snap.conns[0].first_seen += 1;
+        assert!(original.inspect(&snap).is_none());
     }
 
     #[test]

@@ -18,6 +18,7 @@
 pub mod enrich;
 pub mod hash;
 pub mod query;
+pub mod restart_manager;
 pub mod services;
 pub mod signature;
 
@@ -324,12 +325,9 @@ impl ProcessTable {
         });
     }
 
-    /// The live generation of every PID (at most one per PID).
-    pub fn alive(&self) -> Vec<Arc<Process>> {
-        self.by_pid
-            .values()
-            .filter_map(|g| g.last().filter(|p| p.is_alive()).cloned())
-            .collect()
+    /// Includes retained exited generations so the GUI can resolve historical parents.
+    pub fn generations(&self) -> Vec<Arc<Process>> {
+        self.by_pid.values().flatten().cloned().collect()
     }
 
     pub fn alive_count(&self) -> usize {

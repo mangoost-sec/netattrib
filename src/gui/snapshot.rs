@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::aggregate::{Engine, SnapshotOpts, SortKey};
+use crate::aggregate::{BindOwner, Engine, SnapshotOpts, SortKey};
 use crate::console;
 use crate::dns::DomainSource;
-use crate::model::{fmt_endpoint, Direction, EventKind, FlowKey, Proto, Record};
+use crate::model::{
+    fmt_endpoint, Attribution, Direction, EventKind, FlowKey, Proto, Record, Source,
+};
 use crate::output::Enricher;
 use crate::process::Process;
 use crate::util::{self, FileTime, TICKS_PER_SEC};
@@ -93,8 +95,11 @@ pub struct Conn {
     pub tx: u64,
     pub rx: u64,
     pub last_activity: FileTime,
+    pub first_seen: FileTime,
     /// `Some(t)`: closed, and the close was received at `t`.
     pub closed: Option<FileTime>,
+    pub source: Source,
+    pub attribution: Attribution,
     /// Loopback rows only.
     pub link: Option<LocalLink>,
 }
@@ -201,7 +206,8 @@ pub struct Snapshot {
     pub seq: u64,
     pub taken: FileTime,
     pub conns: Vec<Conn>,
-    /// Live processes, plus exited ones that still own a row in `conns`.
+    pub binds: Vec<BindOwner>,
+    /// Live processes, socket owners, and retained ancestors needed to explain them.
     pub procs: Vec<Node>,
     pub roots: Vec<usize>,
     /// Pre-order walk of the forest (parents before children).
@@ -356,8 +362,15 @@ fn build(
         changed_since: FileTime::MAX,
     });
     let mut tree = TreeBuilder::new(me);
-    for p in engine.processes() {
-        tree.add(p, enr);
+    let (generations, mut binds) = engine.process_context();
+    for p in generations.iter().filter(|p| p.is_alive()) {
+        tree.add(p.clone(), enr);
+    }
+    binds.sort_unstable_by_key(|b| (b.local.port(), b.proto == Proto::Udp, b.local, b.pid));
+    for b in &binds {
+        if let Some(p) = &b.proc {
+            tree.add(p.clone(), enr);
+        }
     }
     let mut conns = Vec::with_capacity(live.live.len() + closed.len());
     for c in live.live {
@@ -365,6 +378,8 @@ fn build(
         row.tcp_state = c.state.label();
         row.dir = c.dir;
         (row.tx, row.rx, row.last_activity) = (c.tx, c.rx, c.last_activity);
+        row.first_seen = c.first_seen;
+        (row.source, row.attribution) = (c.source, c.attribution);
         conns.push(row);
     }
     for (t, r) in closed {
@@ -372,16 +387,20 @@ fn build(
         row.tcp_state = r.state.label();
         row.dir = r.direction;
         (row.tx, row.rx, row.last_activity) = (r.bytes_sent, r.bytes_recv, r.ts);
+        row.first_seen = r.ts.saturating_sub(r.duration);
         row.closed = Some(*t);
+        (row.source, row.attribution) = (r.source, r.attribution);
         conns.push(row);
     }
     finish_rows(&mut conns);
+    tree.add_retained_parents(&generations, enr);
     let (procs, roots, preorder, index) = tree.finish();
     let c = &engine.counters;
     Snapshot {
         seq,
         taken: now,
         conns,
+        binds,
         procs,
         roots,
         preorder,
@@ -459,7 +478,7 @@ impl TreeBuilder {
         }
         let i = self.nodes.len();
         self.index.insert(ident(&p), i);
-        let services = enr.services(&p);
+        let services = enr.services.for_instance(&p);
         let mut search = p.name.to_lowercase();
         if let Some(s) = &services {
             search.push(' ');
@@ -496,8 +515,33 @@ impl TreeBuilder {
             tx: 0,
             rx: 0,
             last_activity: 0,
+            first_seen: 0,
             closed: None,
+            source: Source::Snapshot,
+            attribution: Attribution::Exact,
             link: None,
+        }
+    }
+
+    fn add_retained_parents(&mut self, generations: &[Arc<Process>], enr: &Enricher) {
+        let mut by_pid: HashMap<u32, Vec<&Arc<Process>>> = HashMap::new();
+        for p in generations {
+            by_pid.entry(p.pid).or_default().push(p);
+        }
+        let mut i = 0;
+        // Adding a parent also makes its own parent eligible. add() deduplicates instances.
+        while i < self.nodes.len() {
+            let child = &self.nodes[i].proc;
+            if let Some(parent) = by_pid.get(&child.ppid).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| could_parent(p, child))
+                    .max_by_key(|p| p.create_time)
+            }) {
+                self.add(parent.clone(), enr);
+            }
+            i += 1;
         }
     }
 
@@ -515,12 +559,11 @@ impl TreeBuilder {
             if p.ppid == 0 || p.ppid == p.pid {
                 continue;
             }
-            let created = p.create_time;
             self.nodes[i].parent = by_pid.get(&p.ppid).and_then(|cands| {
                 cands
                     .iter()
                     .copied()
-                    .filter(|&j| self.nodes[j].proc.create_time <= created)
+                    .filter(|&j| could_parent(&self.nodes[j].proc, p))
                     .max_by_key(|&j| self.nodes[j].proc.create_time)
             });
         }
@@ -552,6 +595,17 @@ impl TreeBuilder {
         }
         (self.nodes, roots, preorder, self.index)
     }
+}
+
+fn could_parent(parent: &Process, child: &Process) -> bool {
+    parent.pid != child.pid
+        && parent.pid != 0
+        && parent.attribution != Attribution::Exited
+        && child.create_time != 0
+        && parent.create_time <= child.create_time
+        && parent
+            .exit_time()
+            .is_none_or(|exit| exit > child.create_time)
 }
 
 fn walk(nodes: &[Node], from: &[usize], seen: &mut [bool], out: &mut Vec<usize>) {
@@ -627,6 +681,29 @@ mod tests {
         );
         let curl = index[&(30, 300)];
         assert_eq!(nodes[curl].parent, Some(index[&(20, 200)]));
+    }
+
+    #[test]
+    fn retained_parent_must_have_lived_when_child_started() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut t = ProcessTable::new(Filter::default(), tx);
+        let enr = Enricher {
+            dns: Dns::new(false, 0),
+            services: Arc::new(ServiceMap::default()),
+        };
+        let parent = proc(&mut t, 10, 0, 100, "parent.exe");
+        parent.mark_exited(300);
+        let child = proc(&mut t, 20, 10, 200, "child.exe");
+        let gap = proc(&mut t, 30, 10, 400, "unknown-parent.exe");
+        let replacement = proc(&mut t, 10, 0, 500, "replacement.exe");
+        let mut b = TreeBuilder::default();
+        for p in [child, gap, replacement] {
+            b.add(p, &enr);
+        }
+        b.add_retained_parents(&t.generations(), &enr);
+        let (nodes, _, _, index) = b.finish();
+        assert_eq!(nodes[index[&(20, 200)]].parent, Some(index[&(10, 100)]));
+        assert!(nodes[index[&(30, 400)]].parent.is_none());
     }
 
     #[test]
