@@ -322,6 +322,7 @@ mod tests {
             session_id: 0,
             included: true,
             attribution: crate::model::Attribution::Exact,
+            placeholder: false,
             user: Default::default(),
             sha256: Default::default(),
             signature: Default::default(),

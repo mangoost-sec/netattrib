@@ -56,6 +56,8 @@ pub struct Process {
     pub session_id: u32,
     pub included: bool,
     pub attribution: Attribution,
+    /// A fallback for a network observation, not a kernel process generation.
+    pub(crate) placeholder: bool,
     /// Filled asynchronously by the enrichment worker: `Some(None)` = tried and denied.
     pub user: OnceLock<Option<UserInfo>>,
     pub sha256: OnceLock<Option<String>>,
@@ -148,10 +150,10 @@ impl ProcessTable {
         let mut fresh: Vec<&SnapEntry> = snap
             .iter()
             .filter(|e| {
-                !self
-                    .by_pid
-                    .get(&e.pid)
-                    .is_some_and(|gens| gens.iter().any(|g| g.create_time == e.create_time))
+                !self.by_pid.get(&e.pid).is_some_and(|gens| {
+                    gens.iter()
+                        .any(|g| !g.placeholder && g.create_time == e.create_time)
+                })
             })
             .collect();
         fresh.sort_by_key(|e| e.create_time);
@@ -162,20 +164,29 @@ impl ProcessTable {
     }
 
     pub fn insert(&mut self, seed: Seed) -> Arc<Process> {
-        if let Some(existing) = self.find_exact(seed.pid, seed.create_time) {
-            if let Some(t) = seed.exit_time {
-                existing.mark_exited(t);
-            }
-            return existing;
-        }
-        // A new generation implies every older generation of this PID is dead.
+        let mut exit_time = seed.exit_time;
         if let Some(gens) = self.by_pid.get(&seed.pid) {
-            for g in gens {
-                if g.create_time < seed.create_time {
-                    g.mark_exited(seed.create_time);
+            for g in gens.iter().filter(|g| !g.placeholder) {
+                match g.create_time.cmp(&seed.create_time) {
+                    std::cmp::Ordering::Less => g.mark_exited(seed.create_time),
+                    std::cmp::Ordering::Equal => {
+                        if let Some(t) = exit_time {
+                            g.mark_exited(t);
+                        }
+                        return g.clone();
+                    }
+                    // A start may arrive after that of its successor.
+                    std::cmp::Ordering::Greater => {
+                        exit_time.get_or_insert(g.create_time);
+                        break;
+                    }
                 }
             }
         }
+        self.add(seed, exit_time, false)
+    }
+
+    fn add(&mut self, seed: Seed, exit_time: Option<FileTime>, placeholder: bool) -> Arc<Process> {
         let name_lc = seed.name.to_lowercase();
         let path_lc = seed.path.to_lowercase();
         // netattrib never reports itself (its own PTR lookups would only add noise).
@@ -189,13 +200,14 @@ impl ProcessTable {
             pid: seed.pid,
             ppid: seed.ppid,
             create_time: seed.create_time,
-            exit_time: AtomicU64::new(seed.exit_time.unwrap_or(0)),
+            exit_time: AtomicU64::new(exit_time.unwrap_or(0)),
             name: seed.name,
             path: seed.path,
             key,
             session_id: seed.session_id,
             included,
             attribution: seed.attribution,
+            placeholder,
             user: OnceLock::new(),
             sha256: OnceLock::new(),
             signature: OnceLock::new(),
@@ -213,7 +225,7 @@ impl ProcessTable {
         self.by_pid
             .get(&pid)?
             .iter()
-            .find(|g| g.create_time == create_time)
+            .find(|g| !g.placeholder && g.create_time == create_time)
             .cloned()
     }
 
@@ -221,7 +233,11 @@ impl ProcessTable {
         // The parent must predate the child, otherwise the PPID was recycled.
         self.by_pid
             .get(&ppid)
-            .and_then(|gens| gens.iter().rev().find(|g| g.create_time <= child_created))
+            .and_then(|gens| {
+                gens.iter()
+                    .rev()
+                    .find(|g| !g.placeholder && g.create_time <= child_created)
+            })
             .is_some_and(|g| g.included)
     }
 
@@ -248,7 +264,7 @@ impl ProcessTable {
     pub fn lookup(&self, pid: u32, ts: FileTime) -> Option<Arc<Process>> {
         let gens = self.by_pid.get(&pid)?;
         for g in gens.iter().rev() {
-            if g.create_time <= ts + CREATE_SKEW {
+            if !g.placeholder && g.create_time <= ts.saturating_add(CREATE_SKEW) {
                 return match g.exit_time() {
                     None => Some(g.clone()),
                     Some(exit) if ts <= exit + EXIT_GRACE => Some(g.clone()),
@@ -303,16 +319,33 @@ impl ProcessTable {
             }
         }
         // Owner is gone (or the PID now belongs to a younger process): placeholder.
-        self.insert(Seed {
-            pid,
-            ppid: 0,
-            create_time: ts.saturating_sub(1),
-            session_id: 0,
-            name: "<exited>".into(),
-            path: String::new(),
-            attribution: Attribution::Exited,
-            exit_time: Some(ts),
-        })
+        self.placeholder(pid, ts)
+    }
+
+    fn placeholder(&mut self, pid: u32, ts: FileTime) -> Arc<Process> {
+        if let Some(p) = self.by_pid.get(&pid).and_then(|gens| {
+            gens.iter().rev().find(|g| {
+                g.placeholder
+                    && g.exit_time()
+                        .is_some_and(|exit| ts >= exit && ts - exit <= EXIT_GRACE)
+            })
+        }) {
+            return p.clone();
+        }
+        self.add(
+            Seed {
+                pid,
+                ppid: 0,
+                create_time: ts.saturating_sub(1),
+                session_id: 0,
+                name: "<exited>".into(),
+                path: String::new(),
+                attribution: Attribution::Exited,
+                exit_time: Some(ts),
+            },
+            Some(ts.max(1)),
+            true,
+        )
     }
 
     /// Drops exited generations that are old and no longer referenced by any flow.
@@ -334,7 +367,7 @@ impl ProcessTable {
     pub fn alive_count(&self) -> usize {
         self.by_pid
             .values()
-            .filter(|g| g.last().is_some_and(|p| p.is_alive()))
+            .filter(|g| g.iter().any(|p| p.is_alive()))
             .count()
     }
 }
@@ -419,6 +452,37 @@ mod tests {
         let b = t.insert(seed(100, 50, "b.exe"));
         assert!(!a.is_alive());
         assert!(b.is_alive());
+    }
+
+    #[test]
+    fn late_real_start_supersedes_placeholder_even_on_timestamp_collision() {
+        let (tx, _rx) = channel();
+        let s = TICKS_PER_SEC;
+        for created in [s, 2 * s - 1] {
+            let mut t = ProcessTable::new(Filter::default(), tx.clone());
+            let fallback = t.placeholder(100, 2 * s);
+            assert!(t.lookup(100, 2 * s).is_none());
+            let real = t.insert(seed(100, created, "real.exe"));
+            assert!(!Arc::ptr_eq(&fallback, &real));
+            assert!(Arc::ptr_eq(&t.lookup(100, 2 * s).unwrap(), &real));
+            assert!(real.is_alive());
+
+            t.on_exit(100, created, 3 * s, "real.exe");
+            assert_eq!(real.exit_time(), Some(3 * s));
+            assert_eq!(fallback.exit_time(), Some(2 * s));
+        }
+    }
+
+    #[test]
+    fn late_older_start_is_retired_by_the_known_successor() {
+        let (tx, _rx) = channel();
+        let mut t = ProcessTable::new(Filter::default(), tx);
+        let s = TICKS_PER_SEC;
+        let newer = t.insert(seed(100, 5 * s, "new.exe"));
+        let older = t.insert(seed(100, s, "old.exe"));
+        assert_eq!(older.exit_time(), Some(5 * s));
+        assert!(Arc::ptr_eq(&t.lookup(100, 2 * s).unwrap(), &older));
+        assert!(Arc::ptr_eq(&t.lookup(100, 6 * s).unwrap(), &newer));
     }
 
     #[test]

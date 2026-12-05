@@ -114,13 +114,6 @@ pub struct ExeStats {
     pub last_seen: FileTime,
 }
 
-struct Pending {
-    deadline: FileTime,
-    first: NetEvent,
-    tx: u64,
-    rx: u64,
-}
-
 struct Listener {
     proc: Option<Arc<Process>>,
     poll_gen: u64,
@@ -134,7 +127,8 @@ pub struct State {
     exe_index: HashMap<String, usize>,
     listen_ports: HashSet<u16>,
     listeners: HashMap<(Proto, SocketAddr, u32), Listener>,
-    pending: HashMap<FlowKey, Pending>,
+    pending: HashMap<FlowKey, Vec<NetEvent>>,
+    pending_events: usize,
     poll_gen: u64,
     first_poll_done: bool,
     last_gc: FileTime,
@@ -150,6 +144,13 @@ pub struct Engine {
 }
 
 type Outbox = Vec<Record>;
+
+#[derive(PartialEq, Eq)]
+enum NetOutcome {
+    Applied,
+    Unattributed,
+    Deferred,
+}
 
 impl Engine {
     pub fn new(
@@ -169,6 +170,7 @@ impl Engine {
                 listen_ports: HashSet::new(),
                 listeners: HashMap::new(),
                 pending: HashMap::new(),
+                pending_events: 0,
                 poll_gen: 0,
                 first_poll_done: false,
                 last_gc: now,
@@ -220,11 +222,11 @@ impl Engine {
                 let keys: Vec<FlowKey> = st
                     .pending
                     .iter()
-                    .filter(|(_, p)| p.first.pid == pid)
+                    .filter(|(_, events)| events[0].pid == pid)
                     .map(|(k, _)| *k)
                     .collect();
                 for k in keys {
-                    st.resolve_pending(k, cfg, dns, out);
+                    st.resolve_pending(k, None, cfg, dns, out);
                 }
             }
         });
@@ -339,7 +341,7 @@ impl Engine {
         self.with_state(|st, cfg, dns, out| {
             let keys: Vec<FlowKey> = st.pending.keys().copied().collect();
             for k in keys {
-                st.resolve_pending(k, cfg, dns, out);
+                st.resolve_pending(k, Some(FileTime::MAX), cfg, dns, out);
             }
             let keys: Vec<FlowKey> = st.flows.keys().copied().collect();
             for k in keys {
@@ -412,35 +414,81 @@ impl State {
     }
 
     fn net(&mut self, ev: NetEvent, cfg: &EngineConfig, dns: &Dns, c: &Counters, out: &mut Outbox) {
+        if let Some(events) = self.pending.get_mut(&ev.key) {
+            events.push(ev);
+            self.pending_events += 1;
+            if self.pending_events > MAX_PENDING {
+                // Under pressure, resolve this tuple rather than lose its teardown.
+                self.resolve_pending(ev.key, Some(FileTime::MAX), cfg, dns, out);
+            }
+        } else {
+            match self.apply_net(ev, false, cfg, dns, out) {
+                NetOutcome::Deferred if self.pending_events < MAX_PENDING => {
+                    self.pending.insert(ev.key, vec![ev]);
+                    self.pending_events += 1;
+                    c.deferred.fetch_add(1, Ordering::Relaxed);
+                }
+                NetOutcome::Deferred | NetOutcome::Unattributed => {
+                    c.unattributed.fetch_add(1, Ordering::Relaxed);
+                }
+                NetOutcome::Applied => {}
+            }
+        }
+    }
+
+    fn same_generation(&self, f: &Flow, owner: Option<&Process>) -> bool {
+        if !f.proc.placeholder {
+            return owner.is_some_and(|p| p.create_time == f.proc.create_time);
+        }
+        // Keep the emitted open's identity, but let a late real start confirm which
+        // generation owns it. A later generation must still replace it on tuple reuse.
+        let opened_by = self.procs.lookup(f.proc.pid, f.first_seen);
+        opened_by.as_ref().map(|p| p.create_time) == owner.map(|p| p.create_time)
+    }
+
+    fn apply_net(
+        &mut self,
+        ev: NetEvent,
+        force: bool,
+        cfg: &EngineConfig,
+        dns: &Dns,
+        out: &mut Outbox,
+    ) -> NetOutcome {
         let owner = (ev.pid != 0)
             .then(|| self.procs.lookup(ev.pid, ev.ts))
             .flatten();
         if let Some(f) = self.flows.get(&ev.key) {
             let owner_changed = ev.pid != 0
                 && (ev.pid != f.proc.pid
-                    || owner
-                        .as_ref()
-                        .is_some_and(|p| p.create_time != f.proc.create_time));
+                    || match owner.as_deref() {
+                        Some(p) => !self.same_generation(f, Some(p)),
+                        // The previous generation is no longer eligible, but the
+                        // successor's ProcessStart may not have arrived yet.
+                        None => {
+                            !f.proc.placeholder && f.proc.exit_time().is_some_and(|t| ev.ts > t)
+                        }
+                    });
             if owner_changed {
                 // A disconnect proves nothing about the current owner. Other mismatched
                 // events must be newer than our last observation before they can replace it.
                 if ev.op == NetOp::Disconnect || ev.ts <= f.last_observed() {
-                    return;
+                    return NetOutcome::Applied;
                 }
                 self.replace_flow(ev.key, ev.ts, out);
-            } else if (ev.pid == 0 && ev.ts < f.first_seen)
+            } else if (ev.ts < f.first_seen
+                && (ev.pid == 0 || (ev.op == NetOp::Disconnect && f.source == Source::Etw)))
                 || (ev.pid != 0
-                    && (owner.is_none()
+                    && ((owner.is_none() && !self.same_generation(f, None))
                         || (ev.op == NetOp::Disconnect && ev.ts < f.proc.create_time)))
             {
-                return;
+                return NetOutcome::Applied;
             }
         }
         if let Some(f) = self.flows.get_mut(&ev.key) {
             promote(f, &ev);
             if ev.op == NetOp::Disconnect {
                 self.close(ev.key, ev.ts, CloseReason::Disconnect, out);
-                return;
+                return NetOutcome::Applied;
             }
             let exe = f.exe;
             let old = f.state;
@@ -462,25 +510,15 @@ impl State {
                 let f = &self.flows[&ev.key];
                 out.push(record(EventKind::State, ev.ts, ev.key, f, state, dir, None));
             }
-            return;
-        }
-        if let Some(p) = self.pending.get_mut(&ev.key) {
-            if p.first.pid == ev.pid {
-                match ev.op {
-                    NetOp::Send => p.tx += ev.size as u64,
-                    NetOp::Recv => p.rx += ev.size as u64,
-                    _ => {}
-                }
-            }
-            return;
+            return NetOutcome::Applied;
         }
         match ev.op {
             // Teardown of something we never saw open: nothing useful to report.
-            NetOp::Disconnect => return,
+            NetOp::Disconnect => return NetOutcome::Applied,
             NetOp::Send | NetOp::Recv | NetOp::Retransmit
                 if self.tombstones.contains_key(&ev.key) =>
             {
-                return
+                return NetOutcome::Applied
             }
             NetOp::Connect | NetOp::Accept | NetOp::Reconnect => {
                 self.tombstones.remove(&ev.key);
@@ -488,65 +526,53 @@ impl State {
             _ => {}
         }
         if ev.pid == 0 {
-            c.unattributed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return NetOutcome::Unattributed;
         }
-        match owner {
-            Some(p) => self.open_from_etw(ev, p, Attribution::Exact, 0, 0, cfg, dns, out),
-            None => {
-                if self.pending.len() >= MAX_PENDING {
-                    c.unattributed.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                c.deferred.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = match ev.op {
-                    NetOp::Send => (ev.size as u64, 0),
-                    NetOp::Recv => (0, ev.size as u64),
-                    _ => (0, 0),
-                };
-                self.pending.insert(
-                    ev.key,
-                    Pending {
-                        deadline: ev.ts + PENDING_WAIT,
-                        first: ev,
-                        tx,
-                        rx,
-                    },
-                );
-            }
-        }
-    }
-
-    fn resolve_pending(&mut self, key: FlowKey, cfg: &EngineConfig, dns: &Dns, out: &mut Outbox) {
-        let Some(p) = self.pending.remove(&key) else {
-            return;
-        };
-        let ev = p.first;
-        let (proc, attr) = match self.procs.lookup(ev.pid, ev.ts) {
+        let (proc, attr) = match owner {
             Some(proc) => (proc, Attribution::Exact),
-            None => {
+            None if force => {
                 let proc = self.procs.resolve(ev.pid, ev.ts);
                 let attr = proc.attribution;
                 (proc, attr)
             }
+            None => return NetOutcome::Deferred,
         };
-        // The first event's bytes are already folded into p.tx/p.rx.
-        let mut first = ev;
-        if matches!(first.op, NetOp::Send | NetOp::Recv) {
-            first.size = 0;
-        }
-        self.open_from_etw(first, proc, attr, p.tx, p.rx, cfg, dns, out);
+        self.open_from_etw(ev, proc, attr, dns, out);
+        NetOutcome::Applied
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn resolve_pending(
+        &mut self,
+        key: FlowKey,
+        now: Option<FileTime>,
+        cfg: &EngineConfig,
+        dns: &Dns,
+        out: &mut Outbox,
+    ) {
+        let mut events = self.pending.remove(&key).unwrap();
+        // Keep the opening observation first. Order the rest by event time so, for
+        // example, a disconnect delivered after a successor's connect closes the old flow.
+        events[1..].sort_by_key(|ev| ev.ts);
+        let consumed = events
+            .iter()
+            .take_while(|&&ev| {
+                let force = now.is_some_and(|now| ev.ts.saturating_add(PENDING_WAIT) <= now);
+                self.apply_net(ev, force, cfg, dns, out) != NetOutcome::Deferred
+            })
+            .count();
+        self.pending_events -= consumed;
+        if consumed < events.len() {
+            // A successor's start may still be in flight. Keep it and its suffix queued.
+            events.drain(..consumed);
+            self.pending.insert(key, events);
+        }
+    }
+
     fn open_from_etw(
         &mut self,
         ev: NetEvent,
         proc: Arc<Process>,
         attribution: Attribution,
-        tx: u64,
-        rx: u64,
-        _cfg: &EngineConfig,
         dns: &Dns,
         out: &mut Outbox,
     ) {
@@ -571,19 +597,10 @@ impl State {
             out,
         );
         if let Some(f) = self.flows.get_mut(&ev.key) {
-            f.tx += tx;
-            f.rx += rx;
             apply_op(f, &ev);
             f.state = state;
             if let Some(i) = f.exe {
-                let e = &mut self.exes[i];
-                e.tx += tx;
-                e.rx += rx;
-                if let Some(r) = e.remotes.get_mut(&ev.key.remote.ip()) {
-                    r.tx += tx;
-                    r.rx += rx;
-                }
-                account_bytes(e, &ev);
+                account_bytes(&mut self.exes[i], &ev);
             }
         }
     }
@@ -759,7 +776,7 @@ impl State {
                             p.attribution != Attribution::Exited
                                 && p.create_time <= t1
                                 && p.exit_time().is_none_or(|exit| exit > t1)
-                                && p.create_time != f.proc.create_time
+                                && !self.same_generation(f, Some(&p))
                         }));
                 // A poll can race with ETW delivery. An older sample without a
                 // matching owner can't replace or update the current flow.
@@ -934,11 +951,11 @@ impl State {
             let due: Vec<FlowKey> = self
                 .pending
                 .iter()
-                .filter(|(_, p)| p.deadline <= now)
+                .filter(|(_, events)| events[0].ts.saturating_add(PENDING_WAIT) <= now)
                 .map(|(k, _)| *k)
                 .collect();
             for k in due {
-                self.resolve_pending(k, cfg, dns, out);
+                self.resolve_pending(k, Some(now), cfg, dns, out);
             }
         }
         let idle: Vec<FlowKey> = self
@@ -1341,6 +1358,19 @@ mod tests {
         rx.try_iter().collect()
     }
 
+    fn start(e: &Engine, pid: u32, create_time: FileTime) {
+        e.on_process_start(Seed {
+            pid,
+            ppid: 1,
+            create_time,
+            session_id: 1,
+            name: format!("pid{pid}.exe"),
+            path: String::new(),
+            attribution: Attribution::Exact,
+            exit_time: None,
+        });
+    }
+
     #[test]
     fn gui_binds_keep_all_owners_and_refresh_reused_pids_in_both_modes() {
         for etw in [false, true] {
@@ -1438,6 +1468,139 @@ mod tests {
         assert_eq!(recs[0].proc.name, "late.exe");
         let snap = e.snapshot(&opts());
         assert_eq!(snap.rows[0].tx, 700);
+    }
+
+    #[test]
+    fn pending_lifecycle_replays_once_with_original_timestamps() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("8.8.4.4:443", 50003);
+        e.on_net(ev(300, NetOp::Send, k, 7, 5 * S));
+        e.on_net(ev(300, NetOp::Disconnect, k, 0, 5 * S + 3));
+        e.on_net(ev(300, NetOp::Recv, k, 11, 5 * S + 1));
+        e.on_net(ev(300, NetOp::Retransmit, k, 0, 5 * S + 2));
+        e.on_net(ev(300, NetOp::Send, k, 99, 5 * S + 4));
+        assert!(drain(&rx).is_empty());
+
+        start(&e, 300, 4 * S);
+        e.shutdown(9 * S);
+        let records = drain(&rx);
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].kind, records[0].ts), (EventKind::Open, 5 * S));
+        let close = &records[1];
+        assert_eq!(close.reason, Some(CloseReason::Disconnect));
+        assert_eq!(close.ts, 5 * S + 3);
+        assert_eq!(close.duration, 3);
+        assert_eq!(
+            (close.bytes_sent, close.bytes_recv, close.retransmits),
+            (7, 11, 1)
+        );
+    }
+
+    #[test]
+    fn pending_tuple_keeps_successor_events_until_its_owner_resolves() {
+        for successor in [300, 301] {
+            let (e, rx) = engine_with(Filter::default(), true);
+            let k = key("8.8.4.4:443", 50004);
+            e.on_net(ev(300, NetOp::Connect, k, 0, 4 * S));
+            e.on_net(ev(successor, NetOp::Connect, k, 0, 6 * S));
+            // Delayed teardown of the old flow and a disconnect from another owner.
+            e.on_net(ev(300, NetOp::Disconnect, k, 0, 4 * S + 1));
+            e.on_net(ev(200, NetOp::Disconnect, k, 0, 6 * S + 1));
+            e.on_net(ev(successor, NetOp::Send, k, 13, 6 * S + 2));
+            e.on_net(ev(successor, NetOp::Disconnect, k, 0, 6 * S + 3));
+
+            e.on_process_stop(300, 3 * S, 4 * S + 1, "old.exe");
+            start(&e, 300, 3 * S);
+            let old = drain(&rx);
+            assert_eq!(old.len(), 2);
+            assert_eq!((old[0].kind, old[0].ts), (EventKind::Open, 4 * S));
+            assert_eq!(old[1].reason, Some(CloseReason::Disconnect));
+            assert_eq!(old[1].ts, 4 * S + 1);
+            start(&e, successor, 5 * S);
+            let new = drain(&rx);
+            assert_eq!(new.len(), 2);
+            assert_eq!((new[0].kind, new[0].ts), (EventKind::Open, 6 * S));
+            assert_eq!(
+                (new[0].proc.pid, new[0].proc.create_time),
+                (successor, 5 * S)
+            );
+            assert_eq!(new[1].reason, Some(CloseReason::Disconnect));
+            assert_eq!((new[1].ts, new[1].bytes_sent), (6 * S + 3, 13));
+            e.shutdown(9 * S);
+            assert!(drain(&rx).is_empty());
+        }
+    }
+
+    #[test]
+    fn late_real_start_matches_placeholder_flow_without_reopening_it() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("8.8.4.4:443", 50005);
+        let pid = u32::MAX;
+        e.on_net(ev(pid, NetOp::Connect, k, 0, 4 * S));
+        e.tick(4 * S + PENDING_WAIT);
+        let open = drain(&rx);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].attribution, Attribution::Exited);
+
+        start(&e, pid, 3 * S);
+        e.on_net(ev(pid, NetOp::Send, k, 17, 6 * S));
+        e.on_net(ev(pid, NetOp::Disconnect, k, 0, 3 * S + 1));
+        assert!(drain(&rx).is_empty());
+        e.on_net(ev(pid, NetOp::Disconnect, k, 0, 6 * S + 1));
+        let close = drain(&rx);
+        assert_eq!(close.len(), 1);
+        assert!(Arc::ptr_eq(&open[0].proc, &close[0].proc));
+        assert_eq!(close[0].reason, Some(CloseReason::Disconnect));
+        assert_eq!((close[0].ts, close[0].bytes_sent), (6 * S + 1, 17));
+
+        e.on_net(ev(pid, NetOp::Connect, k, 0, 7 * S));
+        let new = drain(&rx);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].proc.create_time, 3 * S);
+        assert_eq!(new[0].attribution, Attribution::Exact);
+    }
+
+    #[test]
+    fn pending_reused_pid_replaces_an_old_flow_without_a_disconnect() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("8.8.4.4:443", 50006);
+        e.on_net(ev(300, NetOp::Connect, k, 0, 4 * S));
+        e.on_net(ev(300, NetOp::Send, k, 23, 6 * S));
+        e.on_net(ev(300, NetOp::Disconnect, k, 0, 6 * S + 1));
+        e.on_process_stop(300, 3 * S, 5 * S, "old.exe");
+        start(&e, 300, 3 * S);
+        let old = drain(&rx);
+        assert_eq!(old.len(), 2);
+        assert_eq!(old[0].proc.create_time, 3 * S);
+        assert_eq!(old[1].reason, Some(CloseReason::Gone));
+        assert_eq!((old[1].ts, old[1].bytes_sent), (6 * S, 0));
+
+        start(&e, 300, 5 * S + 1);
+        let new = drain(&rx);
+        assert_eq!(new.len(), 2);
+        assert_eq!((new[0].ts, new[0].proc.create_time), (6 * S, 5 * S + 1));
+        assert_eq!(new[1].reason, Some(CloseReason::Disconnect));
+        assert_eq!((new[1].ts, new[1].bytes_sent), (6 * S + 1, 23));
+    }
+
+    #[test]
+    fn pending_timeout_keeps_teardown_even_without_a_process_start() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("8.8.4.4:443", 50007);
+        e.on_net(ev(u32::MAX, NetOp::Connect, k, 0, 4 * S));
+        e.on_net(ev(u32::MAX, NetOp::Disconnect, k, 0, 5 * S));
+        e.tick(4 * S + PENDING_WAIT);
+        e.shutdown(9 * S);
+        let records = drain(&rx);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            (records[0].ts, records[0].attribution),
+            (4 * S, Attribution::Exited)
+        );
+        assert_eq!(
+            (records[1].ts, records[1].reason),
+            (5 * S, Some(CloseReason::Disconnect))
+        );
     }
 
     #[test]
