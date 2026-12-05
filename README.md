@@ -643,8 +643,14 @@ result is written to `selftest-result.txt`.
 * **Signature checks are offline**: certificate revocation is not checked, so a binary signed with a
   certificate revoked after the fact still shows as signed. Signatures are checked in the GUI only;
   the console outputs carry no signature fields.
-* **Close Connection** works for IPv4 TCP only (Windows offers no API for IPv6 or UDP), and an
-  application may reconnect at once.
+* **Close Connection** works for IPv4 TCP only. It refuses unverifiable targets: the process
+  instance and Windows TCP creation timestamp must agree when the menu opens and at the click,
+  and the socket cannot be newer than the displayed flow. The TCP timestamp is not a unique
+  socket ID, and Windows deletes by endpoint tuple, so reuse between the final check and deletion
+  cannot be ruled out. An application may reconnect at once.
+* **Terminate process** requires a matching, nonzero process creation time and a successful
+  noncritical result on the same handle used to terminate. The process can still exit or change
+  criticality after the check.
 
 ---
 
