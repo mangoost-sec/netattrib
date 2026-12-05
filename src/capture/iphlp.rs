@@ -6,9 +6,11 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use windows_sys::Win32::Foundation::ERROR_INVALID_DATA;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_MODULE,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_MODULE, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID,
+    TCP_TABLE_OWNER_MODULE_CONNECTIONS, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 
 use crate::model::{canonical, ConnState};
@@ -105,6 +107,31 @@ impl IpHelper {
             pid: r.dwOwningPid,
         }));
         Ok(())
+    }
+
+    /// Only requested by the GUI when verifying an IPv4 close target.
+    pub fn tcp4_owner_module(
+        &mut self,
+    ) -> Result<impl Iterator<Item = MIB_TCPROW_OWNER_MODULE> + '_, u32> {
+        let size = self.fetch(|p, s| unsafe {
+            GetExtendedTcpTable(p, s, 0, AF_INET, TCP_TABLE_OWNER_MODULE_CONNECTIONS, 0)
+        })?;
+        // Unlike the PID table, the first row can be aligned past the 4-byte count.
+        let offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
+        if size < 4 || size > self.buf.len() * 8 {
+            return Err(ERROR_INVALID_DATA);
+        }
+        let base = self.buf.as_ptr().cast::<u8>();
+        let count = unsafe { base.cast::<u32>().read() } as usize;
+        if count > size.saturating_sub(offset) / std::mem::size_of::<MIB_TCPROW_OWNER_MODULE>() {
+            return Err(ERROR_INVALID_DATA);
+        }
+        Ok((0..count).map(move |i| unsafe {
+            base.add(offset)
+                .cast::<MIB_TCPROW_OWNER_MODULE>()
+                .add(i)
+                .read_unaligned()
+        }))
     }
 
     pub fn udp(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {

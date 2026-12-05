@@ -11,15 +11,16 @@ use std::process::{Command, Stdio};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MR_MID_NOT_FOUND, ERROR_NOT_FOUND,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    SetTcpEntry, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCP_STATE_DELETE_TCB,
+    SetTcpEntry, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_MODULE, MIB_TCP_STATE_DELETE_TCB,
 };
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    IsProcessCritical, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE,
+    IsProcessCritical, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -32,11 +33,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL,
 };
 
+use crate::capture::iphlp::IpHelper;
+use crate::model::ConnState;
 use crate::process::query;
 use crate::util::{from_wide, wide, FileTime};
 use crate::win::{last_error, Handle};
 
 use super::locale::{tr, Language};
+use super::snapshot::Ident;
 
 /// Size of a maximized window on the primary monitor. Called before eframe makes the process
 /// DPI aware, so the values are in 96-DPI units: the same points egui sizes windows in.
@@ -110,22 +114,128 @@ fn delete_tcb_row(local: SocketAddrV4, remote: SocketAddrV4) -> MIB_TCPROW_LH {
     }
 }
 
-/// Closes the IPv4 TCP connection `local -> remote`, as System Informer's "Close" does: the
-/// stack drops it and resets the peer. Windows offers this for IPv4 only, to administrators.
-pub fn close_tcp(local: SocketAddrV4, remote: SocketAddrV4, lang: Language) -> Result<(), String> {
-    let denied = lang.text(
+#[derive(Clone, Copy)]
+pub(super) struct TcpSample {
+    pub local: SocketAddrV4,
+    pub remote: SocketAddrV4,
+    pub owner: Ident,
+    pub first_seen: FileTime,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TcpTarget {
+    pub sample: TcpSample,
+    created: FileTime,
+}
+
+fn tcp_denied(lang: Language) -> &'static str {
+    lang.text(
         "access denied (run as administrator)",
         "доступ запрещён (запустите от имени администратора)",
-    );
+    )
+}
+
+fn unverified_tcp(lang: Language) -> &'static str {
+    lang.text(
+        "the connection changed, closed, or could not be verified",
+        "соединение изменилось, было закрыто или не удалось его проверить",
+    )
+}
+
+fn tcp_creation(
+    sample: TcpSample,
+    row: &MIB_TCPROW_LH,
+    rows: impl IntoIterator<Item = MIB_TCPROW_OWNER_MODULE>,
+) -> Option<FileTime> {
+    let mut matching = rows.into_iter().filter(|r| {
+        r.dwLocalAddr == row.dwLocalAddr
+            && r.dwRemoteAddr == row.dwRemoteAddr
+            && r.dwLocalPort as u16 == row.dwLocalPort as u16
+            && r.dwRemotePort as u16 == row.dwRemotePort as u16
+    });
+    let r = matching.next()?;
+    let created = FileTime::try_from(r.liCreateTimestamp).ok()?;
+    let state = ConnState::from_mib(r.dwState);
+    // A replacement created after the GUI first saw its row must not become the target.
+    (matching.next().is_none()
+        && sample.owner.0 != 0
+        && sample.owner.1 != 0
+        && r.dwOwningPid == sample.owner.0
+        && !state.is_terminal()
+        && !matches!(state, ConnState::Listen | ConnState::Unknown)
+        && (sample.owner.1..=sample.first_seen).contains(&created))
+    .then_some(created)
+}
+
+fn verify_tcp(
+    sample: TcpSample,
+    row: &MIB_TCPROW_LH,
+    lang: Language,
+) -> Result<(FileTime, Handle), String> {
+    let refuse = || unverified_tcp(lang).to_owned();
+    let (pid, created) = sample.owner;
+    if pid == 0 || created == 0 || created > sample.first_seen {
+        return Err(refuse());
+    }
+    let owner = Handle::new(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    })
+    .ok_or_else(refuse)?;
+    if query::create_time_of(&owner) != Some(created) {
+        return Err(refuse());
+    }
+    let mut table = IpHelper::default();
+    let rows = table.tcp4_owner_module().map_err(|e| {
+        tr!(
+            lang,
+            "cannot verify the connection in the TCP table (error {e})",
+            "не удалось проверить соединение в таблице TCP (ошибка {e})"
+        )
+    })?;
+    let tcp_created = tcp_creation(sample, row, rows).ok_or_else(refuse)?;
+    if unsafe { WaitForSingleObject(owner.0, 0) } != WAIT_TIMEOUT {
+        return Err(refuse());
+    }
+    Ok((tcp_created, owner))
+}
+
+/// Pin the OS timestamp when the context menu opens; don't acquire a new target on click.
+pub(super) fn identify_tcp(sample: TcpSample, lang: Language) -> Result<TcpTarget, String> {
+    if !crate::win::is_elevated() {
+        return Err(tcp_denied(lang).into());
+    }
+    let row = delete_tcb_row(sample.local, sample.remote);
+    let (created, _) = verify_tcp(sample, &row, lang)?;
+    Ok(TcpTarget { sample, created })
+}
+
+fn verify_tcp_target(target: TcpTarget, lang: Language) -> Result<(MIB_TCPROW_LH, Handle), String> {
+    let sample = target.sample;
+    let row = delete_tcb_row(sample.local, sample.remote);
+    let (created, owner) = verify_tcp(sample, &row, lang)?;
+    if created != target.created {
+        return Err(unverified_tcp(lang).into());
+    }
+    Ok((row, owner))
+}
+
+/// Windows offers IPv4 TCP deletion only by tuple, not by socket/owner identity. Even with
+/// the same timestamp in both lookups, a tuple can be reused after the last lookup and before
+/// deletion. Do not retry the deletion, and do not claim these checks are atomic.
+pub(super) fn close_tcp(target: TcpTarget, lang: Language) -> Result<(), String> {
     // Unelevated, Windows 11 answers ERROR_MR_MID_NOT_FOUND ("no such connection") rather than
     // ERROR_ACCESS_DENIED, which would misreport a live connection as closed.
     if !crate::win::is_elevated() {
-        return Err(denied.into());
+        return Err(tcp_denied(lang).into());
     }
-    let row = delete_tcb_row(local, remote);
+    let (row, _owner) = verify_tcp_target(target, lang)?;
     match unsafe { SetTcpEntry(&row) } {
         0 => Ok(()),
-        ERROR_ACCESS_DENIED => Err(denied.into()),
+        ERROR_ACCESS_DENIED => Err(tcp_denied(lang).into()),
         // A connection that no longer exists comes back as ERROR_MR_MID_NOT_FOUND.
         ERROR_MR_MID_NOT_FOUND | ERROR_NOT_FOUND => Err(lang
             .text("the connection is already closed", "соединение уже закрыто")
@@ -138,10 +248,37 @@ pub fn close_tcp(local: SocketAddrV4, remote: SocketAddrV4, lang: Language) -> R
     }
 }
 
-/// Terminates the process instance `(pid, create_time)`. Refuses a PID that now belongs to a
-/// different process, and critical system processes (killing one crashes Windows).
+fn require_noncritical(critical: Result<bool, u32>, lang: Language) -> Result<(), String> {
+    match critical {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(lang
+            .text(
+                "it is a critical system process; terminating it would crash Windows",
+                "это критический системный процесс; его завершение приведёт к сбою Windows",
+            )
+            .into()),
+        Err(e) => Err(tr!(
+            lang,
+            "cannot verify whether the process is critical (error {e})",
+            "не удалось проверить, является ли процесс критическим (ошибка {e})"
+        )),
+    }
+}
+
+/// Verify and terminate via the same handle so subsequent PID reuse cannot redirect the kill.
+/// The process can still exit or change criticality between the check and termination.
 pub fn terminate_process(pid: u32, create_time: FileTime, lang: Language) -> Result<(), String> {
     let t = |en, ru| lang.text(en, ru);
+    let unverified = || {
+        t(
+            "the process creation time could not be verified",
+            "не удалось проверить время создания процесса",
+        )
+        .to_owned()
+    };
+    if create_time == 0 {
+        return Err(unverified());
+    }
     let h = Handle::new(unsafe {
         OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -164,7 +301,10 @@ pub fn terminate_process(pid: u32, create_time: FileTime, lang: Language) -> Res
             "не удалось открыть процесс (ошибка {e})"
         ),
     })?;
-    if create_time != 0 && query::create_time_of(&h) != Some(create_time) {
+    let actual = query::create_time_of(&h)
+        .filter(|&created| created != 0)
+        .ok_or_else(unverified)?;
+    if actual != create_time {
         return Err(t(
             "the process has already exited (its PID now belongs to another one)",
             "процесс уже завершился (PID принадлежит другому процессу)",
@@ -172,13 +312,12 @@ pub fn terminate_process(pid: u32, create_time: FileTime, lang: Language) -> Res
         .into());
     }
     let mut critical = 0;
-    if unsafe { IsProcessCritical(h.0, &mut critical) } != 0 && critical != 0 {
-        return Err(t(
-            "it is a critical system process; terminating it would crash Windows",
-            "это критический системный процесс; его завершение приведёт к сбою Windows",
-        )
-        .into());
-    }
+    let critical = if unsafe { IsProcessCritical(h.0, &mut critical) } == 0 {
+        Err(last_error())
+    } else {
+        Ok(critical != 0)
+    };
+    require_noncritical(critical, lang)?;
     if unsafe { TerminateProcess(h.0, 1) } == 0 {
         return Err(tr!(
             lang,
@@ -402,36 +541,113 @@ mod tests {
         assert_eq!(row.dwLocalPort >> 16, 0);
     }
 
-    /// Elevated: the connection is reset and a second close finds nothing. Not elevated:
-    /// refused with a hint to run as administrator.
+    #[test]
+    fn tcp_creation_refuses_unverified_table_rows() {
+        use super::*;
+        let sample = TcpSample {
+            local: "127.0.0.1:1234".parse().unwrap(),
+            remote: "127.0.0.1:5678".parse().unwrap(),
+            owner: (42, 100),
+            first_seen: 200,
+        };
+        let row = delete_tcb_row(sample.local, sample.remote);
+        let good = MIB_TCPROW_OWNER_MODULE {
+            dwState: 5, // ESTABLISHED
+            dwLocalAddr: row.dwLocalAddr,
+            dwLocalPort: row.dwLocalPort,
+            dwRemoteAddr: row.dwRemoteAddr,
+            dwRemotePort: row.dwRemotePort,
+            dwOwningPid: 42,
+            liCreateTimestamp: 150,
+            ..Default::default()
+        };
+        assert_eq!(tcp_creation(sample, &row, [good]), Some(150));
+        assert_eq!(tcp_creation(sample, &row, []), None);
+        assert_eq!(tcp_creation(sample, &row, [good, good]), None);
+        for (pid, timestamp, state) in [
+            (43, 150, 5),
+            (42, 0, 5),
+            (42, -1, 5),
+            (42, 99, 5),
+            (42, 201, 5),
+            (42, 150, 11), // TIME_WAIT
+        ] {
+            let stale = MIB_TCPROW_OWNER_MODULE {
+                dwOwningPid: pid,
+                liCreateTimestamp: timestamp,
+                dwState: state,
+                ..good
+            };
+            assert_eq!(tcp_creation(sample, &row, [stale]), None);
+        }
+    }
+
+    /// Only uses sockets created by this test, even when running elevated.
     #[test]
     fn closes_an_ipv4_tcp_connection() {
-        use std::io::Read;
+        use super::*;
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server = listener.local_addr().unwrap();
         let mut client = std::net::TcpStream::connect(server).unwrap();
-        let (_accepted, _) = listener.accept().unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
         let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
             (client.local_addr().unwrap(), server)
         else {
             unreachable!("bound to 127.0.0.1")
         };
-        let lang = super::Language::English;
-        let result = super::close_tcp(local, remote, lang);
+        let lang = Language::English;
+        let pid = std::process::id();
+        let created = query::create_time_of(&query::open_limited(pid).unwrap()).unwrap();
+        let sample = TcpSample {
+            local,
+            remote,
+            owner: (pid, created),
+            first_seen: crate::util::now(),
+        };
+        let row = delete_tcb_row(local, remote);
+        let (created, _) = verify_tcp(sample, &row, lang).expect("live loopback TCP identity");
+        let target = TcpTarget { sample, created };
+        assert!(verify_tcp_target(target, lang).is_ok());
+        // Same tuple and owner, wrong pinned TCP timestamp: refuse before deletion.
+        let mut stale = target;
+        stale.created += 1;
+        assert!(verify_tcp_target(stale, lang).is_err());
+        stale = target;
+        stale.sample.owner.1 += 1;
+        assert!(verify_tcp_target(stale, lang).is_err());
+
+        let mut buf = [0u8; 1];
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        accepted.write_all(b"x").unwrap();
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"x");
         if crate::win::is_elevated() {
-            result.expect("close as administrator");
-            client
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut buf = [0u8; 1];
-            assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)), "reset");
-            assert!(super::close_tcp(local, remote, lang)
-                .unwrap_err()
-                .contains("already closed"));
+            let target = identify_tcp(sample, lang).unwrap();
+            close_tcp(target, lang).expect("close as administrator");
+            match client.read(&mut buf) {
+                Ok(0) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(10053 | 10054)) => {}
+                other => panic!("expected the socket to close or reset: {other:?}"),
+            }
+            assert!(close_tcp(target, lang).is_err());
         } else {
-            let e = result.unwrap_err();
+            let e = identify_tcp(sample, lang)
+                .err()
+                .expect("refuses unelevated");
             assert!(e.contains("administrator"), "{e}");
         }
+    }
+
+    #[test]
+    fn termination_requires_a_successful_noncritical_result() {
+        use super::*;
+        let lang = Language::English;
+        assert!(require_noncritical(Ok(false), lang).is_ok());
+        assert!(require_noncritical(Ok(true), lang).is_err());
+        assert!(require_noncritical(Err(ERROR_ACCESS_DENIED), lang).is_err());
     }
 
     #[test]
@@ -448,6 +664,8 @@ mod tests {
             .expect("creation time");
         // The PID now belonging to a different instance (wrong creation time) is refused.
         let lang = super::Language::English;
+        assert!(super::terminate_process(pid, 0, lang).is_err());
+        assert!(child.try_wait().unwrap().is_none(), "still running");
         assert!(super::terminate_process(pid, created + 1, lang).is_err());
         assert!(child.try_wait().unwrap().is_none(), "still running");
         super::terminate_process(pid, created, lang).expect("terminate");

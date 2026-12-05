@@ -28,7 +28,7 @@ mod table;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
@@ -308,10 +308,15 @@ enum RowAction {
     Select(Ident),
     OpenUrl(String),
     CloseTcp {
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        target: native::TcpTarget,
         name: String,
     },
+}
+
+#[derive(Clone)]
+struct RowMenuTarget {
+    row: RowRef,
+    close_tcp: Result<native::TcpTarget, String>,
 }
 
 enum NodeAction {
@@ -428,7 +433,7 @@ struct App {
     /// "Terminate process" awaiting confirmation.
     confirm_kill: Option<KillTarget>,
     /// The row a table context menu was opened on.
-    row_menu: Option<RowRef>,
+    row_menu: Option<RowMenuTarget>,
     rows_key: Option<RowsKey>,
     /// Indices into `snap.conns`: filtered and sorted.
     rows: Vec<usize>,
@@ -1479,13 +1484,19 @@ impl App {
                         self.inspected_flow = Some(RowRef::of(c));
                     }
                     if resp.secondary_clicked() {
-                        menu_target = Some(RowRef::of(c));
+                        menu_target = Some(RowMenuTarget {
+                            row: RowRef::of(c),
+                            close_tcp: self.close_tcp_target(c),
+                        });
                     }
                     resp.context_menu(|ui| {
                         // The table re-sorts every second, so the row under an open menu can
                         // change: act on the connection that was right-clicked.
-                        if let Some(target) = menu_target.as_ref().and_then(|r| r.find(&snap)) {
-                            action = self.row_menu(ui, target);
+                        if let Some((c, target)) = menu_target
+                            .as_ref()
+                            .and_then(|target| target.row.find(&snap).map(|c| (c, target)))
+                        {
+                            action = self.row_menu(ui, c, &target.close_tcp);
                         } else {
                             ui.label(t("Connection no longer available", "Соединение больше недоступно"));
                         }
@@ -1532,34 +1543,38 @@ impl App {
                 self.inspected_flow = None;
             }
             Some(RowAction::OpenUrl(url)) => self.open_url(&url),
-            Some(RowAction::CloseTcp {
-                local,
-                remote,
-                name,
-            }) => match native::close_tcp(local, remote, lang) {
-                Ok(()) => self.notify(
-                    tr!(
-                        lang,
-                        "Closed the connection {local} to {remote} ({name})",
-                        "Соединение {local} → {remote} ({name}) закрыто"
+            Some(RowAction::CloseTcp { target, name }) => {
+                let native::TcpSample { local, remote, .. } = target.sample;
+                match native::close_tcp(target, lang) {
+                    Ok(()) => self.notify(
+                        tr!(
+                            lang,
+                            "Closed the connection {local} to {remote} ({name})",
+                            "Соединение {local} → {remote} ({name}) закрыто"
+                        ),
+                        false,
                     ),
-                    false,
-                ),
-                Err(e) => self.notify(
-                    tr!(
-                        lang,
-                        "Cannot close the connection: {e}",
-                        "Не удалось закрыть соединение: {e}"
+                    Err(e) => self.notify(
+                        tr!(
+                            lang,
+                            "Cannot close the connection: {e}",
+                            "Не удалось закрыть соединение: {e}"
+                        ),
+                        true,
                     ),
-                    true,
-                ),
-            },
+                }
+            }
             None => {}
         }
     }
 
     /// Right-click menu of a connection row.
-    fn row_menu(&self, ui: &mut egui::Ui, c: &Conn) -> Option<RowAction> {
+    fn row_menu(
+        &self,
+        ui: &mut egui::Ui,
+        c: &Conn,
+        close_tcp: &Result<native::TcpTarget, String>,
+    ) -> Option<RowAction> {
         let lang = self.language;
         let t = |en, ru| lang.text(en, ru);
         let mut action = investigation_menu(ui, &c.proc, Some(RowRef::of(c)), self.language)
@@ -1639,44 +1654,19 @@ impl App {
             }
         }
         ui.separator();
-        let tcp4 = match (c.key.proto, c.key.local, c.key.remote) {
-            (Proto::Tcp, SocketAddr::V4(l), SocketAddr::V4(r)) if !r.ip().is_unspecified() => {
-                Some((l, r))
-            }
-            _ => None,
-        };
-        let why_not = if c.closed.is_some() {
-            Some(t(
-                "The connection is already closed",
-                "Соединение уже закрыто",
-            ))
-        } else if tcp4.is_none() {
-            Some(t(
-                "Windows can close IPv4 TCP connections only",
-                "Windows может закрывать только соединения TCP по IPv4",
-            ))
-        } else if !self.info.elevated {
-            Some(t(
-                "Requires administrator rights: use Restart as administrator",
-                "Нужны права администратора: перезапустите от его имени",
-            ))
-        } else {
-            None
-        };
         if ui
-            .add_enabled(why_not.is_none(), egui::Button::new(t("Close Connection", "Закрыть соединение")))
+            .add_enabled(close_tcp.is_ok(), egui::Button::new(t("Close Connection", "Закрыть соединение")))
             .on_hover_text(t(
                 "Drops the connection and resets the remote end.\n\
                  The application may simply reconnect.",
                 "Разрывает соединение и сбрасывает его на удалённой стороне.\nПриложение может подключиться заново.",
             ))
-            .on_disabled_hover_text(why_not.unwrap_or_default())
+            .on_disabled_hover_text(close_tcp.as_ref().err().map_or("", String::as_str))
             .clicked()
         {
-            if let Some((local, remote)) = tcp4 {
+            if let Ok(target) = close_tcp {
                 action = Some(RowAction::CloseTcp {
-                    local,
-                    remote,
+                    target: *target,
                     name: c.proc.name.clone(),
                 });
             }
@@ -1685,6 +1675,50 @@ impl App {
             ui.close();
         }
         action
+    }
+
+    fn close_tcp_target(&self, c: &Conn) -> Result<native::TcpTarget, String> {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru).to_owned();
+        if c.closed.is_some() {
+            return Err(t(
+                "The connection is already closed",
+                "Соединение уже закрыто",
+            ));
+        }
+        let (Proto::Tcp, SocketAddr::V4(local), SocketAddr::V4(remote)) =
+            (c.key.proto, c.key.local, c.key.remote)
+        else {
+            return Err(t(
+                "Windows can close IPv4 TCP connections only",
+                "Windows может закрывать только соединения TCP по IPv4",
+            ));
+        };
+        if local.ip().is_unspecified()
+            || remote.ip().is_unspecified()
+            || local.port() == 0
+            || remote.port() == 0
+        {
+            return Err(t(
+                "Only connected TCP sockets can be closed",
+                "Можно закрыть только подключённые сокеты TCP",
+            ));
+        }
+        if !self.info.elevated {
+            return Err(t(
+                "Requires administrator rights: use Restart as administrator",
+                "Нужны права администратора: перезапустите от его имени",
+            ));
+        }
+        native::identify_tcp(
+            native::TcpSample {
+                local,
+                remote,
+                owner: ident(&c.proc),
+                first_seen: c.first_seen,
+            },
+            lang,
+        )
     }
 
     fn counting(&self) -> Counting {
@@ -2070,13 +2104,20 @@ fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>, lang: Language) -> Option<N
     let killable = p.is_alive() && p.pid > 4 && p.pid != std::process::id();
     if ui
         .add_enabled(
-            killable,
+            killable && p.create_time != 0,
             egui::Button::new(t("Terminate process…", "Завершить процесс…")),
         )
-        .on_disabled_hover_text(t(
-            "Exited, a kernel pseudo-process, or netattrib itself",
-            "Процесс завершён, является псевдопроцессом ядра или самим netattrib",
-        ))
+        .on_disabled_hover_text(if killable {
+            t(
+                "The process creation time could not be verified",
+                "Не удалось проверить время создания процесса",
+            )
+        } else {
+            t(
+                "Exited, a kernel pseudo-process, or netattrib itself",
+                "Процесс завершён, является псевдопроцессом ядра или самим netattrib",
+            )
+        })
         .clicked()
     {
         action = Some(NodeAction::Terminate(KillTarget {
