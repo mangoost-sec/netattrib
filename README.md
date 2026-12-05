@@ -554,8 +554,8 @@ and `dns_queries[]` (`name`, `count`).
 SHA-256 before running it:
 
 ```powershell
-(Get-FileHash .\netattrib-v1.0.0-windows-x64.zip -Algorithm SHA256).Hash
-Get-Content .\netattrib-v1.0.0-windows-x64.zip.sha256
+(Get-FileHash .\netattrib-v1.1.0-windows-x64.zip -Algorithm SHA256).Hash
+Get-Content .\netattrib-v1.1.0-windows-x64.zip.sha256
 ```
 
 The two hashes must match (letter case does not matter).

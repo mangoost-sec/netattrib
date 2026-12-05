@@ -414,8 +414,8 @@ netattrib --no-gui -e setup.exe --tree --dns-events --log C:\logs\setup.jsonl
 [Releases](https://github.com/mangoost-sec/netattrib/releases) и проверьте контрольную сумму:
 
 ```powershell
-(Get-FileHash .\netattrib-v1.0.0-windows-x64.zip -Algorithm SHA256).Hash
-Get-Content .\netattrib-v1.0.0-windows-x64.zip.sha256
+(Get-FileHash .\netattrib-v1.1.0-windows-x64.zip -Algorithm SHA256).Hash
+Get-Content .\netattrib-v1.1.0-windows-x64.zip.sha256
 ```
 
 Хеши должны совпасть (регистр букв не важен).
