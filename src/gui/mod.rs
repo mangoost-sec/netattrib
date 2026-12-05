@@ -24,6 +24,7 @@ mod native;
 mod ports;
 mod settings;
 mod snapshot;
+mod table;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -34,7 +35,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
 
 use crate::aggregate::Engine;
 use crate::console;
@@ -52,6 +52,7 @@ use snapshot::{
     ident, Account, Conn, Control, Ident, Node, Shared, Snapshot, CLOSED_RETENTION, HISTORY_CAP,
     STATE_LOCAL_IN, STATE_PROXY,
 };
+use table::{ColumnLayout, Columns, Headers};
 
 pub use native::{detach_private_console, error_box};
 pub use snapshot::Feed;
@@ -165,7 +166,9 @@ enum Col {
     Process,
     Pid,
     Local,
+    LocalPort,
     Remote,
+    RemotePort,
     Domain,
     Proto,
     State,
@@ -173,32 +176,33 @@ enum Col {
     Recv,
 }
 
-/// The table's columns: title, initial width, minimum width. Like a spreadsheet, every column
-/// is resized on its own by dragging its right edge (the columns after it move along, and the
-/// table scrolls sideways once they no longer fit), and double-clicking its header or right
-/// edge fits it to its contents. Content never widens a column by itself: cells are clipped,
-/// because a column that grows with its widest value shifts everything to its right.
-const COLUMNS: [(Col, &str, f32, f32); 9] = [
+/// Column identity, title, initial width, and minimum width.
+const COLUMNS: Columns<Col, 11> = [
     (Col::Process, "Process", 140.0, 60.0),
     (Col::Pid, "PID", 65.0, 45.0),
     (Col::Local, "Local Address", 150.0, 70.0),
+    (Col::LocalPort, "Local Port", 100.0, 60.0),
     (Col::Remote, "Remote Address", 150.0, 70.0),
+    (Col::RemotePort, "Remote Port", 110.0, 60.0),
     (Col::Domain, "Domain", 200.0, 90.0),
     (Col::Proto, "Proto", 60.0, 40.0),
     (Col::State, "State", 90.0, 50.0),
     (Col::Sent, "Sent", 75.0, 50.0),
     (Col::Recv, "Recv", 75.0, 50.0),
 ];
-const MAX_COLUMN_WIDTH: f32 = 1200.0;
-/// Room after the widest value when a column is fitted to its contents.
-const FIT_PADDING: f32 = 6.0;
 /// The connection table's id salt (egui_extras derives its column-resize handles' ids from it).
 const TABLE_ID: &str = "connections-table";
 
 /// Current width of each column, in [`COLUMNS`] order (persisted in the settings).
-type ColumnWidths = [f32; 9];
+type ColumnWidths = [f32; COLUMNS.len()];
 /// The AutoFilter of each column, in [`COLUMNS`] order.
-type ColumnFilters = [ColumnFilter; 9];
+type ColumnFilters = [ColumnFilter; COLUMNS.len()];
+
+impl Col {
+    fn numeric(self) -> bool {
+        matches!(self, Self::Pid | Self::LocalPort | Self::RemotePort)
+    }
+}
 
 /// Which byte counters exist; Sent and Recv show `—` otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,10 +401,7 @@ struct App {
     /// The sort a header click replaced: `(clicked column, previous sort, previous order)`.
     /// A double-click (fit to contents) undoes its first click's re-sort.
     sort_undo: Option<(Col, Col, bool)>,
-    /// Table column widths: read back from the table every frame, persisted in the settings.
-    col_widths: ColumnWidths,
-    /// `col_widths` changed here (fit to contents): hand them to the table next frame.
-    apply_widths: bool,
+    columns: ColumnLayout<{ COLUMNS.len() }>,
     /// Header AutoFilters (session only), and a counter bumped whenever one changes.
     filters: ColumnFilters,
     filters_version: u64,
@@ -481,8 +482,7 @@ impl App {
             sort: Col::Process,
             descending: false,
             sort_undo: None,
-            col_widths: saved.column_widths,
-            apply_widths: false,
+            columns: ColumnLayout::new(saved.column_widths),
             filters: ColumnFilters::default(),
             filters_version: 0,
             counts_key: None,
@@ -517,7 +517,7 @@ impl App {
             network_only: self.network_only,
             scope: self.scope,
             language: self.language,
-            column_widths: self.col_widths,
+            column_widths: self.columns.widths,
         }
     }
 
@@ -567,6 +567,7 @@ impl App {
             self.message = None;
             // Loopback descriptions are shown and filtered as text in this column.
             self.filters[column_index(Col::Domain)] = ColumnFilter::default();
+            self.ports.clear_state_filter();
             self.filters_version += 1;
             if let Some(storage) = frame.storage_mut() {
                 self.settings().save(storage);
@@ -1338,22 +1339,8 @@ impl App {
     // ------------------------------------------------------------------------------------
 
     fn connection_table(&mut self, ui: &mut egui::Ui) {
-        // Always-visible bars: hidden floating ones give no hint that columns lie off-screen.
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        let spacing = ui.spacing();
-        let columns_width = self.col_widths.iter().sum::<f32>()
-            + COLUMNS.len() as f32 * spacing.item_spacing.x
-            + spacing.scroll.allocated_width();
-        let width = ui.available_width().max(columns_width);
-        egui::ScrollArea::horizontal()
-            .id_salt("connections")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                // As wide as the columns: past the window's edge they scroll into view. (The
-                // table's own vertical scroll area would clip them otherwise.)
-                ui.set_width(width);
-                self.table(ui);
-            });
+        let widths = self.columns.widths;
+        table::horizontal(ui, "connections", &widths, |ui| self.table(ui));
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {
@@ -1362,76 +1349,37 @@ impl App {
         let snap = self.snap.clone();
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let weak = ui.visuals().weak_text_color();
-        let mut sort_by = None;
-        let mut fit = None;
         let mut action = None;
         let mut menu_target = self.row_menu.clone();
-        let mut widths = self.col_widths;
-        let mut filter_buttons: [Option<egui::Response>; 9] = Default::default();
-
-        let mut builder = TableBuilder::new(ui)
-            .id_salt(TABLE_ID)
-            .striped(true)
-            .resizable(true)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .auto_shrink(false);
-        for (&(_, _, _, min), &width) in COLUMNS.iter().zip(&self.col_widths) {
-            builder = builder.column(
-                Column::initial(width)
-                    .at_least(min)
-                    .at_most(MAX_COLUMN_WIDTH)
-                    .clip(true)
-                    .resizable(true),
-            );
-        }
-        // The table keeps the widths the user dragged to; `initial` only applies after a reset.
-        if std::mem::take(&mut self.apply_widths) {
-            builder.reset();
-        }
-        builder
+        let order = self.columns.order;
+        let mut headers = Headers::new(ui, TABLE_ID);
+        self.columns
+            .builder(ui, TABLE_ID, &COLUMNS)
             .header(row_h + 2.0, |mut header| {
-                for (i, &(col, title, _, _)) in COLUMNS.iter().enumerate() {
-                    // The whole header cell is the sort button (the table senses clicks).
+                for (position, i) in order.into_iter().enumerate() {
+                    let (col, title, ..) = COLUMNS[i];
                     let sorted = (self.sort == col).then_some(self.descending);
                     let filtered = self.filters[i].is_active();
-                    let (_, resp) = header.col(|ui| {
-                        // The cell is exactly as wide as the column. (The response's rect is
-                        // not: egui_extras widens it past the content to catch clicks.)
-                        widths[i] = ui.max_rect().width();
-                        // Its own widget on top of the cell: a click on it never sorts.
-                        filter_buttons[i] = Some(header_cell(
-                            ui,
-                            i,
-                            title,
-                            col == Col::Proto,
-                            sorted,
-                            filtered,
-                            lang,
-                        ));
+                    header.col(|ui| {
+                        let resp = headers.cell(ui, position, i, title, sorted, filtered, lang);
+                        match col {
+                            Col::Sent | Col::Recv => resp.on_hover_text(
+                                t("Bytes since monitoring started (ETW). — = not captured", "Байты с начала наблюдения (ETW). — означает, что данные не собраны"),
+                            ),
+                            Col::Domain => resp.on_hover_text(
+                                t("The name this process resolved (DNS-Client ETW), else reverse DNS.\n\
+                                 Loopback rows show the local process at the other end instead.", "Имя, разрешённое этим процессом (DNS-Client ETW), либо результат обратного DNS.\nДля локальных соединений показан процесс на другом конце."),
+                            ),
+                            Col::State => resp.on_hover_text(tr!(lang,
+                                "TCP state, or for loopback connections:\n\
+                                 {}  connecting to a local proxy or service\n\
+                                 {}  the local proxy or service accepting it",
+                                "Состояние TCP либо обозначение локального соединения:\n{}  обращение к локальному прокси или службе\n{}  входящее соединение у локального прокси или службы",
+                                STATE_PROXY, STATE_LOCAL_IN
+                            )),
+                            _ => resp,
+                        };
                     });
-                    let resp = match col {
-                        Col::Sent | Col::Recv => resp.on_hover_text(
-                            t("Bytes since monitoring started (ETW). — = not captured", "Байты с начала наблюдения (ETW). — означает, что данные не собраны"),
-                        ),
-                        Col::Domain => resp.on_hover_text(
-                            t("The name this process resolved (DNS-Client ETW), else reverse DNS.\n\
-                             Loopback rows show the local process at the other end instead.", "Имя, разрешённое этим процессом (DNS-Client ETW), либо результат обратного DNS.\nДля локальных соединений показан процесс на другом конце."),
-                        ),
-                        Col::State => resp.on_hover_text(tr!(lang,
-                            "TCP state, or for loopback connections:\n\
-                             {}  connecting to a local proxy or service\n\
-                             {}  the local proxy or service accepting it",
-                            "Состояние TCP либо обозначение локального соединения:\n{}  обращение к локальному прокси или службе\n{}  входящее соединение у локального прокси или службы",
-                            STATE_PROXY, STATE_LOCAL_IN
-                        )),
-                        _ => resp,
-                    };
-                    if resp.double_clicked() {
-                        fit = Some(col);
-                    } else if resp.clicked() {
-                        sort_by = Some(col);
-                    }
                 }
             })
             .body(|body| {
@@ -1457,68 +1405,73 @@ impl App {
                     };
                     let bytes = |n: u64| bytes_text(self.bytes_known(c), n);
 
-                    row.col(|ui| {
-                        if is_public(c.key.remote.ip()) {
-                            if let Some(sig) = untrusted(&c.proc) {
-                                let color = signature_color(ui.visuals(), sig);
-                                warning_icon(ui, color).on_hover_text(signature_warning(sig, self.language));
-                            }
-                        }
-                        cell(ui, styled(&c.proc.name).color(if closed { weak } else { accent_color(ui.visuals()) }))
-                            .on_hover_ui(|ui| process_tooltip(ui, &snap.procs[c.node], self.language));
-                    });
-                    row.col(|ui| num(ui, &c.proc.pid.to_string()));
-                    row.col(|ui| {
-                        cell(ui, styled(&c.local).monospace());
-                    });
-                    row.col(|ui| {
-                        cell(ui, styled(&c.remote).monospace());
-                    });
-                    row.col(|ui| match (&c.domain, &c.link) {
-                        (Some((name, src)), _) => {
-                            cell(ui, styled(name)).on_hover_text(match src {
-                                DomainSource::DnsClient => {
-                                    t("Resolved by this process (DNS-Client ETW)", "Разрешено этим процессом (DNS-Client ETW)")
+                    for i in order {
+                        row.col(|ui| match COLUMNS[i].0 {
+                            Col::Process => {
+                                if is_public(c.key.remote.ip()) {
+                                    if let Some(sig) = untrusted(&c.proc) {
+                                        let color = signature_color(ui.visuals(), sig);
+                                        warning_icon(ui, color).on_hover_text(signature_warning(sig, self.language));
+                                    }
                                 }
-                                DomainSource::Ptr => t("Reverse DNS (PTR) lookup", "Обратный DNS-запрос (PTR)"),
-                            });
-                        }
-                        (None, Some(link)) => {
-                            cell(ui, styled(&link.label(lang)).italics()).on_hover_text(
-                                if link.inbound {
-                                    t("Accepted loopback connection from this local process", "Принято локальное соединение от этого процесса")
-                                } else {
-                                    t("Loopback connection to a local proxy or service owned by\n\
-                                     this process. The proxy decides the real destination:\n\
-                                     its own connections show where the traffic went.", "Соединение с локальным прокси или службой этого процесса.\nПрокси выбирает фактический адрес назначения: его соединения показывают, куда ушёл трафик.")
-                                },
-                            );
-                        }
-                        (None, None) => {
-                            cell(ui, RichText::new(""));
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.centered_and_justified(|ui| cell(ui, styled(c.key.proto_label())));
-                    });
-                    row.col(|ui| {
-                        let mut state = styled(c.state);
-                        if let Some(color) = flow_color(ui.visuals(), c) {
-                            state = state.color(color);
-                        }
-                        let direction = match c.dir {
-                            crate::model::Direction::Outbound => t("outbound", "исходящее"),
-                            crate::model::Direction::Inbound => t("inbound", "входящее"),
-                            crate::model::Direction::Unknown => t("unknown", "неизвестно"),
-                        };
-                        cell(ui, state).on_hover_text(tr!(lang,
-                            "Socket state: {} · direction: {direction}{}", "Состояние сокета: {} · направление: {direction}{}",
-                            c.tcp_state,
-                            if closed { t(" · closed", " · закрыто") } else { "" }
-                        ));
-                    });
-                    row.col(|ui| num(ui, &bytes(c.tx)));
-                    row.col(|ui| num(ui, &bytes(c.rx)));
+                                cell(ui, styled(&c.proc.name).color(if closed { weak } else { accent_color(ui.visuals()) }))
+                                    .on_hover_ui(|ui| process_tooltip(ui, &snap.procs[c.node], self.language));
+                            }
+                            Col::Pid => num(ui, &c.proc.pid.to_string()),
+                            col @ (Col::Local | Col::Remote) => {
+                                let address = cell_text(c, col, false, lang);
+                                cell(ui, styled(&address).monospace()).on_hover_text(address);
+                            }
+                            col @ (Col::LocalPort | Col::RemotePort) => {
+                                num(ui, &cell_text(c, col, false, lang));
+                            }
+                            Col::Domain => match (&c.domain, &c.link) {
+                                (Some((name, src)), _) => {
+                                    cell(ui, styled(name)).on_hover_text(match src {
+                                        DomainSource::DnsClient => {
+                                            t("Resolved by this process (DNS-Client ETW)", "Разрешено этим процессом (DNS-Client ETW)")
+                                        }
+                                        DomainSource::Ptr => t("Reverse DNS (PTR) lookup", "Обратный DNS-запрос (PTR)"),
+                                    });
+                                }
+                                (None, Some(link)) => {
+                                    cell(ui, styled(&link.label(lang)).italics()).on_hover_text(
+                                        if link.inbound {
+                                            t("Accepted loopback connection from this local process", "Принято локальное соединение от этого процесса")
+                                        } else {
+                                            t("Loopback connection to a local proxy or service owned by\n\
+                                             this process. The proxy decides the real destination:\n\
+                                             its own connections show where the traffic went.", "Соединение с локальным прокси или службой этого процесса.\nПрокси выбирает фактический адрес назначения: его соединения показывают, куда ушёл трафик.")
+                                        },
+                                    );
+                                }
+                                (None, None) => {
+                                    cell(ui, RichText::new(""));
+                                }
+                            },
+                            Col::Proto => {
+                                ui.centered_and_justified(|ui| cell(ui, styled(c.key.proto_label())));
+                            }
+                            Col::State => {
+                                let mut state = styled(c.state);
+                                if let Some(color) = flow_color(ui.visuals(), c) {
+                                    state = state.color(color);
+                                }
+                                let direction = match c.dir {
+                                    crate::model::Direction::Outbound => t("outbound", "исходящее"),
+                                    crate::model::Direction::Inbound => t("inbound", "входящее"),
+                                    crate::model::Direction::Unknown => t("unknown", "неизвестно"),
+                                };
+                                cell(ui, state).on_hover_text(tr!(lang,
+                                    "Socket state: {} · direction: {direction}{}", "Состояние сокета: {} · направление: {direction}{}",
+                                    c.tcp_state,
+                                    if closed { t(" · closed", " · закрыто") } else { "" }
+                                ));
+                            }
+                            Col::Sent => num(ui, &bytes(c.tx)),
+                            Col::Recv => num(ui, &bytes(c.rx)),
+                        });
+                    }
 
                     let resp = row.response();
                     if resp.clicked() {
@@ -1541,36 +1494,26 @@ impl App {
             });
 
         self.row_menu = menu_target;
-        self.col_widths = widths;
-        for (i, button) in filter_buttons.into_iter().enumerate() {
+        headers.finish(ui, &mut self.columns);
+        for (i, button) in headers.filters.into_iter().enumerate() {
             if let Some(button) = button {
                 self.filter_popup(i, &button);
             }
         }
-        // A double-click on a column's right edge (egui_extras' resize handle) fits it too.
-        let table_id = ui.scope_id().with(egui::IdSalt::new(TABLE_ID));
-        for (i, &(col, ..)) in COLUMNS.iter().enumerate() {
-            let handle = table_id.with("resize_column").with(i);
-            if ui
-                .ctx()
-                .read_response(handle)
-                .is_some_and(|r| r.double_clicked())
-            {
-                fit = Some(col);
-            }
-        }
-        if let Some(col) = fit {
+        if let Some(i) = headers.fit {
+            let col = COLUMNS[i].0;
             // The double-click's first click re-sorted by this column: undo that.
             if let Some((clicked, sort, descending)) = self.sort_undo.take() {
                 if clicked == col {
                     (self.sort, self.descending) = (sort, descending);
                 }
             }
-            self.col_widths[column_index(col)] = self.fit_width(ui, col);
-            self.apply_widths = true;
+            let width = self.fit_width(ui, col);
+            self.columns.set_width(i, width);
             ui.ctx().request_repaint();
         }
-        if let Some(col) = sort_by {
+        if let Some(i) = headers.sort {
+            let col = COLUMNS[i].0;
             self.sort_undo = Some((col, self.sort, self.descending));
             if self.sort == col {
                 self.descending = !self.descending;
@@ -1579,6 +1522,7 @@ impl App {
                 // Biggest talkers first.
                 self.descending = matches!(col, Col::Sent | Col::Recv);
             }
+            ui.ctx().request_repaint();
         }
         match action {
             Some(RowAction::Investigate(action)) => self.investigate(action, ui.ctx()),
@@ -1756,26 +1700,22 @@ impl App {
 
     /// The AutoFilter popup of column `i`, opened and closed by its header button.
     fn filter_popup(&mut self, i: usize, button: &egui::Response) {
-        let just_opened = button.clicked();
-        egui::Popup::from_toggle_button_response(button)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .width(280.0)
-            .show(|ui| {
-                let (col, title, ..) = COLUMNS[i];
-                // Byte counts are too varied to list; the search box still applies.
-                let values = (!matches!(col, Col::Sent | Col::Recv)).then(|| self.column_values(i));
-                let filter = &mut self.filters[i];
-                if autofilter::popup(
-                    ui,
-                    title,
-                    filter,
-                    values.as_deref(),
-                    just_opened,
-                    self.language,
-                ) {
-                    self.filters_version += 1;
-                }
-            });
+        autofilter::show(button, |ui, just_opened| {
+            let (col, title, ..) = COLUMNS[i];
+            // Byte counts are too varied to list; the search box still applies.
+            let values = (!matches!(col, Col::Sent | Col::Recv)).then(|| self.column_values(i));
+            let filter = &mut self.filters[i];
+            if autofilter::popup(
+                ui,
+                title,
+                filter,
+                values.as_deref(),
+                just_opened,
+                self.language,
+            ) {
+                self.filters_version += 1;
+            }
+        });
     }
 
     /// Column `i`'s distinct values, with counts, among the rows every other filter leaves (as
@@ -1792,28 +1732,25 @@ impl App {
                 let c = &self.snap.conns[r];
                 cell_text(c, col, counting.known(c), self.language)
             }),
-            col == Col::Pid,
+            col.numeric(),
         )
     }
 
     /// Fit to contents: the widest of the column's title and its text in every row the table
     /// shows (after filters, not only those on screen), in the table's font.
     fn fit_width(&self, ui: &egui::Ui, col: Col) -> f32 {
-        let measure = |text: String, style: egui::TextStyle| {
-            ui.painter()
-                .layout_no_wrap(text, style.resolve(ui.style()), Color32::WHITE)
-                .size()
-                .x
-        };
         let (_, title, _, min) = COLUMNS[column_index(col)];
         // The header also holds the sort arrow and the filter button; flagged processes carry a
         // warning icon.
-        let header = measure(title.to_string(), egui::TextStyle::Body)
-            + 2.0 * (ui.spacing().icon_width_inner + 2.0);
+        let header = table::header_width(ui, title);
         let cell_style = match col {
-            Col::Pid | Col::Local | Col::Remote | Col::Sent | Col::Recv => {
-                egui::TextStyle::Monospace
-            }
+            Col::Pid
+            | Col::Local
+            | Col::LocalPort
+            | Col::Remote
+            | Col::RemotePort
+            | Col::Sent
+            | Col::Recv => egui::TextStyle::Monospace,
             _ => egui::TextStyle::Body,
         };
         let icon =
@@ -1826,25 +1763,27 @@ impl App {
                 let flagged = col == Col::Process
                     && is_public(c.key.remote.ip())
                     && untrusted(&c.proc).is_some();
-                measure(
+                table::text_width(
+                    ui,
                     cell_text(c, col, self.bytes_known(c), self.language),
                     cell_style.clone(),
                 ) + if flagged { icon } else { 0.0 }
             })
             .fold(header, f32::max);
-        fit(widest, min)
+        table::fit(widest, min)
     }
 
     fn row_text(&self, c: &Conn) -> String {
         let known = self.bytes_known(c);
-        COLUMNS
+        self.columns
+            .order
             .iter()
-            .map(|&(col, ..)| match col {
+            .map(|&i| match COLUMNS[i].0 {
                 // Raw byte counts, blank where nothing is counted.
                 Col::Sent if known => c.tx.to_string(),
                 Col::Recv if known => c.rx.to_string(),
                 Col::Sent | Col::Recv => String::new(),
-                _ => cell_text(c, col, known, self.language),
+                col => cell_text(c, col, known, self.language),
             })
             .collect::<Vec<_>>()
             .join("\t")
@@ -2347,8 +2286,11 @@ fn cell_text(c: &Conn, col: Col, bytes_known: bool, lang: Language) -> String {
     match col {
         Col::Process => c.proc.name.clone(),
         Col::Pid => c.proc.pid.to_string(),
-        Col::Local => c.local.clone(),
-        Col::Remote => c.remote.clone(),
+        Col::Local => ports::address_text(c.key.local),
+        Col::Remote if c.key.remote.ip().is_unspecified() => String::new(),
+        Col::Remote => ports::address_text(c.key.remote),
+        Col::LocalPort => ports::number_text(c.key.local.port().into()),
+        Col::RemotePort => ports::number_text(c.key.remote.port().into()),
         Col::Domain => match (&c.domain, &c.link) {
             (Some((d, _)), _) => d.to_string(),
             (None, Some(link)) => link.label(lang),
@@ -2368,56 +2310,6 @@ fn bytes_text(known: bool, n: u64) -> String {
     } else {
         "—".into()
     }
-}
-
-/// A fitted column: the content plus a little room, within the column's limits.
-fn fit(content: f32, min: f32) -> f32 {
-    (content + FIT_PADDING).ceil().clamp(min, MAX_COLUMN_WIDTH)
-}
-
-/// A header cell of column `i`: the title, truncated to the column ("Remote Ad…" when narrow,
-/// never spilling into the next header), then the sort arrow and the filter button at its right
-/// edge. Returns the filter button's response.
-fn header_cell(
-    ui: &mut egui::Ui,
-    i: usize,
-    title: &str,
-    centered: bool,
-    sorted: Option<bool>,
-    filtered: bool,
-    lang: Language,
-) -> egui::Response {
-    let s = ui.spacing().icon_width_inner;
-    let cell = ui.max_rect();
-    let button_room = s + 2.0;
-    let arrow_room = if sorted.is_some() { s + 2.0 } else { 0.0 };
-    let layout = if centered {
-        Layout::centered_and_justified(egui::Direction::LeftToRight)
-    } else {
-        Layout::left_to_right(Align::Center)
-    };
-    let size = egui::vec2(
-        (cell.width() - button_room - arrow_room).max(0.0),
-        cell.height(),
-    );
-    ui.allocate_ui_with_layout(size, layout, |ui| {
-        ui.add(
-            egui::Label::new(RichText::new(title).strong())
-                .selectable(false)
-                .truncate(),
-        );
-    });
-    if let Some(descending) = sorted {
-        let at = egui::pos2(cell.right() - button_room - s * 0.6, cell.center().y);
-        paint_sort_arrow(ui, at, s, descending);
-    }
-    let button = egui::Rect::from_center_size(
-        egui::pos2(cell.right() - s * 0.5 - 1.0, cell.center().y),
-        egui::vec2(s, s),
-    );
-    // The cell's id is stable (egui_extras salts it with the column), and so is the popup's.
-    let id = ui.scope_id().with(("autofilter", i));
-    autofilter::button(ui, button, id, filtered, lang)
 }
 
 /// Wide enough for the tree and every column at its default width, within the work area.
@@ -2510,8 +2402,10 @@ fn compare(col: Col, a: &Conn, b: &Conn) -> Ordering {
     match col {
         Col::Process => ci(&a.proc.name, &b.proc.name),
         Col::Pid => a.proc.pid.cmp(&b.proc.pid),
-        Col::Local => a.key.local.cmp(&b.key.local),
-        Col::Remote => a.key.remote.cmp(&b.key.remote),
+        Col::Local => ports::address_key(a.key.local).cmp(&ports::address_key(b.key.local)),
+        Col::Remote => ports::address_key(a.key.remote).cmp(&ports::address_key(b.key.remote)),
+        Col::LocalPort => a.key.local.port().cmp(&b.key.local.port()),
+        Col::RemotePort => a.key.remote.port().cmp(&b.key.remote.port()),
         Col::Domain => domain(a).cmp(&domain(b)),
         Col::Proto => a.key.proto_label().cmp(b.key.proto_label()),
         Col::State => a.state.cmp(b.state),
@@ -3195,7 +3089,12 @@ mod tests {
         };
         assert_eq!(search(Col::Domain, "example"), ["curl.exe 198.18.0.17:443"]);
         assert_eq!(search(Col::Remote, "198.18"), ["curl.exe 198.18.0.17:443"]);
-        assert_eq!(search(Col::Remote, ":443").len(), 3);
+        assert!(search(Col::Remote, ":443").is_empty());
+        assert_eq!(search(Col::RemotePort, "443").len(), 3);
+        assert_eq!(
+            search(Col::LocalPort, "50001"),
+            ["WINWORD.EXE 52.109.8.21:443"]
+        );
         assert_eq!(search(Col::Domain, "xray"), ["WINWORD.EXE 127.0.0.1:10808"]);
         // ... in both directions: Word is the far end of the proxy's accepted socket.
         assert_eq!(search(Col::Domain, "winword"), ["xray.exe 127.0.0.1:50123"]);
@@ -3485,7 +3384,9 @@ mod tests {
                 Col::Process,
                 Col::Pid,
                 Col::Local,
+                Col::LocalPort,
                 Col::Remote,
+                Col::RemotePort,
                 Col::Domain,
                 Col::Proto,
                 Col::State,
@@ -3495,20 +3396,51 @@ mod tests {
         );
         for (i, &(col, title, initial, min)) in COLUMNS.iter().enumerate() {
             assert!(
-                min > 0.0 && min <= initial && initial <= MAX_COLUMN_WIDTH,
+                min > 0.0 && min <= initial && initial <= table::MAX_COLUMN_WIDTH,
                 "{title}"
             );
             assert_eq!(column_index(col), i);
         }
         assert_eq!(
             default_column_widths(),
-            [140.0, 65.0, 150.0, 150.0, 200.0, 60.0, 90.0, 75.0, 75.0]
+            [140.0, 65.0, 150.0, 100.0, 150.0, 110.0, 200.0, 60.0, 90.0, 75.0, 75.0]
         );
         // Fitting adds a little room and stays within the column's limits.
-        assert_eq!(fit(100.0, 60.0), 100.0 + FIT_PADDING);
-        assert_eq!(fit(100.2, 60.0), (100.2 + FIT_PADDING).ceil());
-        assert_eq!(fit(10.0, 60.0), 60.0);
-        assert_eq!(fit(5000.0, 60.0), MAX_COLUMN_WIDTH);
+        assert_eq!(table::fit(100.0, 60.0), 100.0 + table::FIT_PADDING);
+        assert_eq!(table::fit(100.2, 60.0), (100.2 + table::FIT_PADDING).ceil());
+        assert_eq!(table::fit(10.0, 60.0), 60.0);
+        assert_eq!(table::fit(5000.0, 60.0), table::MAX_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn split_ports_sort_numerically_and_filter_blanks() {
+        let (mut snap, _) = fixture();
+        let (first, rest) = snap.conns.split_at_mut(1);
+        let (low, high) = (&mut first[0], &mut rest[0]);
+        low.key.local.set_port(80);
+        high.key.local.set_port(443);
+        low.key.remote.set_port(9);
+        high.key.remote.set_port(1024);
+        for col in [Col::LocalPort, Col::RemotePort] {
+            assert_eq!(compare(col, low, high), Ordering::Less);
+        }
+
+        low.key.local = "[fe80::1%12]:0".parse().unwrap();
+        low.key.remote = "[::]:0".parse().unwrap();
+        let text = |col| cell_text(low, col, false, Language::English);
+        assert_eq!(text(Col::Local), "fe80::1%12");
+        assert_eq!(text(Col::Remote), "");
+        for col in [Col::LocalPort, Col::RemotePort] {
+            let blank = text(col);
+            assert!(blank.is_empty());
+            let filter = ColumnFilter {
+                pick: autofilter::Pick::Only([String::new()].into()),
+                ..Default::default()
+            };
+            assert!(filter.admits(&blank));
+            assert!(!filter.admits(&cell_text(high, col, false, Language::English)));
+            assert_eq!(compare(col, low, high), Ordering::Less);
+        }
     }
 
     #[test]
@@ -3519,7 +3451,10 @@ mod tests {
         let text = |c: &Conn, col| cell_text(c, col, true, Language::English);
         assert_eq!(text(word, Col::Process), "WINWORD.EXE");
         assert_eq!(text(word, Col::Pid), "40");
-        assert_eq!(text(word, Col::Local), "10.0.0.2:50001");
+        assert_eq!(text(word, Col::Local), "10.0.0.2");
+        assert_eq!(text(word, Col::LocalPort), "50001");
+        assert_eq!(text(word, Col::Remote), "52.109.8.21");
+        assert_eq!(text(word, Col::RemotePort), "443");
         assert_eq!(text(word, Col::Proto), "TCP4");
         assert_eq!(text(word, Col::Sent), "500 B");
         assert_eq!(cell_text(word, Col::Sent, false, Language::English), "—");

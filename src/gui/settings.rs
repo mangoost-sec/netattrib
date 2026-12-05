@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::Storage;
 
-use super::{locale::Language, ColumnWidths, Scope, COLUMNS, MAX_COLUMN_WIDTH};
+use super::{locale::Language, table::MAX_COLUMN_WIDTH, Col, ColumnWidths, Scope, COLUMNS};
 
 pub const PORTABLE_FILE: &str = "netattrib.settings.ron";
 /// eframe's app id: names the default store's directory.
@@ -21,7 +21,7 @@ const KEY_KEEP_HISTORY: &str = "netattrib.keep_history";
 const KEY_NETWORK_ONLY: &str = "netattrib.network_only";
 const KEY_SCOPE: &str = "netattrib.scope";
 const KEY_LANGUAGE: &str = "netattrib.language";
-/// Comma-separated pixel widths, in table column order.
+/// Comma-separated pixel widths, in default column order.
 const KEY_COLUMN_WIDTHS: &str = "netattrib.column_widths";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,14 +98,21 @@ impl Settings {
     }
 }
 
-/// One width per column, each kept within that column's limits; anything else (a different
-/// column count from another version, text) is rejected as a whole.
+/// Keep each width within its column's limits. Older settings omit the two port widths.
 fn parse_widths(v: &str) -> Option<ColumnWidths> {
     let parsed: Vec<f32> = v
         .split(',')
         .map(|w| w.trim().parse::<f32>().ok().filter(|w| w.is_finite()))
         .collect::<Option<_>>()?;
-    let mut widths: ColumnWidths = parsed.try_into().ok()?;
+    let mut widths = if parsed.len() == COLUMNS.len() - 2 {
+        let mut old = parsed.into_iter();
+        COLUMNS.map(|(col, _, initial, _)| match col {
+            Col::LocalPort | Col::RemotePort => initial,
+            _ => old.next().expect("legacy width for each original column"),
+        })
+    } else {
+        parsed.try_into().ok()?
+    };
     for (w, &(_, _, _, min)) in widths.iter_mut().zip(&COLUMNS) {
         *w = w.clamp(min, MAX_COLUMN_WIDTH);
     }
@@ -164,13 +171,18 @@ mod tests {
             network_only: true,
             scope: Scope::System,
             language: Language::Russian,
-            column_widths: [210.0, 50.0, 120.0, 260.0, 90.0, 40.0, 100.0, 60.0, 61.0],
+            column_widths: [
+                210.0, 50.0, 120.0, 75.0, 260.0, 80.0, 90.0, 40.0, 100.0, 60.0, 61.0,
+            ],
         };
         changed.save(&mut st);
         assert_eq!(Settings::load(Some(&st)), changed);
         assert_eq!(st.0[KEY_SCOPE], "system");
         assert_eq!(st.0[KEY_LANGUAGE], "ru");
-        assert_eq!(st.0[KEY_COLUMN_WIDTHS], "210,50,120,260,90,40,100,60,61");
+        assert_eq!(
+            st.0[KEY_COLUMN_WIDTHS],
+            "210,50,120,75,260,80,90,40,100,60,61"
+        );
 
         // A hand-edited or damaged value falls back to its default; the rest still load.
         st.0.insert(KEY_HIDE_NOISE.into(), "maybe".into());
@@ -192,11 +204,27 @@ mod tests {
         assert_eq!(parse_widths("1,2,3,4,x,6,7,8,9"), None);
         assert_eq!(parse_widths("1,2,3,4,NaN,6,7,8,9"), None);
         // Each width is held within its column's limits.
-        let w = parse_widths("1,2,3,4,5,6,7,8,99999").unwrap();
-        for (i, &(_, title, _, min)) in COLUMNS.iter().enumerate().take(8) {
+        let w = parse_widths("1,2,3,4,5,6,7,8,9,10,99999").unwrap();
+        for (i, &(_, title, _, min)) in COLUMNS.iter().enumerate().take(10) {
             assert_eq!(w[i], min, "{title}");
         }
-        assert_eq!(w[8], MAX_COLUMN_WIDTH);
+        assert_eq!(w[10], MAX_COLUMN_WIDTH);
+        assert_eq!(
+            parse_widths("210,50,120,260,90,40,100,60,61").unwrap(),
+            [
+                210.,
+                50.,
+                120.,
+                defaults[3],
+                260.,
+                defaults[5],
+                90.,
+                40.,
+                100.,
+                60.,
+                61.
+            ]
+        );
         let mut st = Memory::default();
         st.0.insert(KEY_COLUMN_WIDTHS.into(), "garbage".into());
         assert_eq!(Settings::load(Some(&st)).column_widths, defaults);

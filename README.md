@@ -400,10 +400,12 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   row of its own.
 * **Settings → Language** switches the interface between English and Russian. The choice is
   saved with the other window settings; technical table headers and CSV/JSON schemas stay in English.
-* **Port lookup** lists observed TCP listeners and UDP binds in a sortable table in either
-  capture mode, without `--listening`. Enter part of a port number (for example `1` matches
-  `135` and `1080`) to include matching local and remote connection endpoints. Click a row to
-  inspect its owner, or right-click for more actions. Shared binds show each observed owner.
+* **Port lookup** lists observed TCP listeners, UDP binds, and local and remote connection
+  endpoints in either capture mode, without `--listening`. It shares the Connections table's
+  sorting, header filters, resizing, and column reordering. Use *Contains…* in the Port
+  header filter for partial matches (for example, `1` matches `135` and `1080`), or tick
+  exact values in the checklist. Port and PID sort numerically. Click a row to inspect its
+  owner, or right-click for more actions. Shared binds show each observed owner.
 * **File lookup** accepts a full Windows file path or a file selected with *Browse…*. Windows
   Restart Manager reports current holders without interrupting capture, not file history or
   every open handle. Results are labeled with the submitted path. Matched live process
@@ -449,21 +451,23 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   warning badge in the tree, and a warning triangle before its name on those rows of the table.
   The process tooltip shows *Signed by …* (with *catalog* or *app package* where that applies),
   *Not signed*, or the reason the signature is invalid.
-* **Connection table**: Process · PID · Local Address · Remote Address · Domain · Proto · State ·
+* **Connection table**: Process · PID · Local Address · Local Port · Remote Address · Remote Port · Domain · Proto · State ·
   Sent · Recv. Sizes are shown as B/KB/MB/GB, or `—` where nothing is counted (polling mode, or
   TCP with `--no-bytes`). The domain comes from the DNS-Client cache first, so fake-IP
   destinations (`198.18.x.x` and the like, §4.6) show the name the application resolved; reverse
   DNS is the fallback. Click a header to sort. Rows with traffic in the last 2 s are bold, and
-  closed connections show a red `CLOSED`. Columns work like a spreadsheet's. Drag a column's
-  right edge to resize it on its own: the columns after it move along, and once they no longer
+  closed connections show a red `CLOSED`. Both port columns sort numerically and missing ports
+  appear as blank cells. Drag the header left or right to move the column, or drag its
+  right edge to resize it: the columns after it move along, and once they no longer
   fit the table scrolls horizontally. Double-click a column's header or right edge to fit it to
   its contents: the widest of its title and its text in every row the filters leave, not only
   those on screen. (The double-click's first click would re-sort; that is undone.) Defaults and
-  minimums: Process 140/60 px, PID 65/45, Local and Remote Address 150/70, Domain 200/90,
+  minimums: Process 140/60 px, PID 65/45, Local and Remote Address 150/70,
+  Local Port 100/60, Remote Port 110/60, Domain 200/90,
   Proto 60/40, State 90/50, Sent and Recv 75/50. Values never widen a column by themselves: long
   ones are cut off, because a column that grows with its widest value shifts every column to
-  its right. Titles too narrow for their column end in `…`. The window opens wide enough for
-  every column at its default width (1440 px, less on smaller screens).
+  its right. Titles too narrow for their column end in `…`. Both tables keep column order
+  and widths across live refreshes and view switches; Connections also saves widths across restarts.
   **Column filters**, Excel's AutoFilter: every header has a funnel button at its right edge,
   gray while the column is unfiltered and cyan while it is filtered. A click on it opens a popup
   and never sorts. The popup has a *Contains…* search box, a case-insensitive substring of

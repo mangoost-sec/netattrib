@@ -61,6 +61,13 @@ impl Language {
     pub fn detail_loading(self) -> &'static str {
         self.text("Collecting…", "Сбор данных…")
     }
+
+    pub fn port_lookup_hint(self) -> &'static str {
+        self.text(
+            "TCP listeners, UDP binds, and connection endpoints. Use the header filters to narrow the results.",
+            "Прослушиваемые TCP-порты, привязки UDP и конечные точки соединений. Используйте фильтры в заголовках.",
+        )
+    }
 }
 
 #[cfg(test)]

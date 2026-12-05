@@ -1,18 +1,19 @@
-//! Search and sort the snapshot's observed socket endpoints.
+//! Filter and sort the snapshot's observed socket endpoints.
 
 use std::{cmp::Ordering, net::SocketAddr};
 
-use eframe::egui::{self, Align, Layout, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
+use eframe::egui::{self, Align, Layout, RichText};
 
+use super::autofilter::{self, ColumnFilter};
 use super::locale::Language;
 use super::snapshot::{ident, Conn, Ident, Snapshot};
-use super::{accent_color, flow_color, investigation_menu, search_box, Investigate, RowRef};
+use super::table::{self, ColumnLayout, Columns, Headers};
+use super::{accent_color, flow_color, investigation_menu, Investigate, RowRef};
 use crate::model::{fmt_endpoint, Proto};
 use crate::process::Process as Owner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sort {
+enum Col {
     Port,
     Protocol,
     Address,
@@ -21,28 +22,40 @@ enum Sort {
     Process,
 }
 
-const COLUMNS: [(Sort, &str, f32); 6] = [
-    (Sort::Port, "Port", 55.),
-    (Sort::Protocol, "Protocol", 65.),
-    (Sort::Address, "Address", 195.),
-    (Sort::State, "State", 120.),
-    (Sort::Pid, "PID", 65.),
-    (Sort::Process, "Process", 130.),
+const COLUMNS: Columns<Col, 6> = [
+    (Col::Port, "Port", 65., 45.),
+    (Col::Protocol, "Protocol", 85., 55.),
+    (Col::Address, "Address", 195., 65.),
+    (Col::State, "State", 120., 60.),
+    (Col::Pid, "PID", 65., 45.),
+    (Col::Process, "Process", 145., 65.),
 ];
+const TABLE_ID: &str = "ports-table";
+type Filters = [ColumnFilter; COLUMNS.len()];
+
+impl Col {
+    fn numeric(self) -> bool {
+        matches!(self, Self::Port | Self::Pid)
+    }
+}
 
 pub(super) struct Ports {
-    query: String,
-    sort: Sort,
+    columns: ColumnLayout<{ COLUMNS.len() }>,
+    filters: Filters,
+    sort: Col,
     descending: bool,
+    sort_undo: Option<(Col, Col, bool)>,
     menu_target: Option<(Ident, Option<RowRef>)>,
 }
 
 impl Default for Ports {
     fn default() -> Self {
         Self {
-            query: String::new(),
-            sort: Sort::Port,
+            columns: ColumnLayout::new(COLUMNS.map(|(_, _, initial, _)| initial)),
+            filters: Filters::default(),
+            sort: Col::Port,
             descending: false,
+            sort_undo: None,
             menu_target: None,
         }
     }
@@ -65,12 +78,32 @@ impl Row<'_> {
     fn target(&self) -> Option<(Ident, Option<RowRef>)> {
         Some((ident(self.process?), self.flow.map(RowRef::of)))
     }
+
+    fn text(&self, col: Col) -> String {
+        match col {
+            Col::Port => number_text(self.endpoint.port().into()),
+            Col::Protocol => self.protocol.into(),
+            Col::Address => address_text(self.endpoint),
+            Col::State => self.state.into(),
+            Col::Pid => number_text(self.pid),
+            Col::Process => self.name().into(),
+        }
+    }
 }
 
 impl Ports {
-    fn select_sort(&mut self, column: Sort) {
+    fn select_sort(&mut self, column: Col) {
+        self.sort_undo = Some((column, self.sort, self.descending));
         self.descending = self.sort == column && !self.descending;
         self.sort = column;
+    }
+
+    pub fn clear_state_filter(&mut self) {
+        let i = COLUMNS
+            .iter()
+            .position(|&(col, ..)| col == Col::State)
+            .unwrap();
+        self.filters[i] = ColumnFilter::default();
     }
 
     pub fn show(
@@ -80,55 +113,14 @@ impl Ports {
         lang: Language,
     ) -> Option<Investigate> {
         let t = |en, ru| lang.text(en, ru);
-        search_box(
-            ui,
-            &mut self.query,
-            t("Filter by port digits…", "Фильтр по цифрам порта…"),
-            220.0,
-            lang,
-        );
-        ui.weak(t(
-            "TCP listeners and UDP binds. Enter digits to also find matching local and remote connection endpoints.",
-            "Прослушиваемые TCP-порты и привязки UDP. Введите цифры, чтобы также найти локальные и удалённые порты соединений.",
-        ));
-        let query = self.query.trim();
-        if !query.bytes().all(|b| b.is_ascii_digit()) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                t("Use digits only.", "Введите только цифры."),
-            );
-            return None;
+        ui.weak(lang.port_lookup_hint());
+        if self.filters.iter().any(ColumnFilter::is_active)
+            && ui.button(t("Clear filters", "Сбросить фильтры")).clicked()
+        {
+            self.filters = Filters::default();
         }
-        let mut rows: Vec<_> = snap
-            .binds
-            .iter()
-            .filter(|b| matches_port(b.local.port(), query))
-            .map(|b| Row {
-                endpoint: b.local,
-                protocol: protocol(b.proto),
-                state: bind_state(b.proto, lang),
-                pid: b.pid,
-                process: b.proc.as_deref(),
-                flow: None,
-            })
-            .collect();
-        if !query.is_empty() {
-            for c in &snap.conns {
-                // Show one row per matching endpoint, but never duplicate the same address.
-                for (i, endpoint) in [c.key.local, c.key.remote].into_iter().enumerate() {
-                    if (i == 0 || endpoint != c.key.local) && matches_port(endpoint.port(), query) {
-                        rows.push(Row {
-                            endpoint,
-                            protocol: protocol(c.key.proto),
-                            state: c.state,
-                            pid: c.proc.pid,
-                            process: Some(&c.proc),
-                            flow: Some(c),
-                        });
-                    }
-                }
-            }
-        }
+        let endpoints = observed_endpoints(snap, lang);
+        let mut rows: Vec<_> = matching_rows(&endpoints, &self.filters, None).collect();
         if rows.is_empty() {
             ui.weak(t(
                 "No observed endpoints match.",
@@ -139,157 +131,172 @@ impl Ports {
 
         let row_h = ui.spacing().interact_size.y;
         let mut action = None;
-        let mut sort_by = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("port-results")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.style_mut().interaction.selectable_labels = false;
-                let width = COLUMNS.iter().map(|(_, _, w)| w).sum::<f32>()
-                    + COLUMNS.len() as f32 * ui.spacing().item_spacing.x
-                    + ui.spacing().scroll.allocated_width();
-                ui.set_width(ui.available_width().max(width));
-                let mut table = TableBuilder::new(ui)
-                    .striped(true)
-                    .sense(Sense::click())
-                    .cell_layout(Layout::left_to_right(Align::Center));
-                for (_, _, width) in COLUMNS {
-                    table = table.column(Column::exact(width).clip(true));
-                }
-                table
-                    .header(row_h, |mut header| {
-                        for (col, title, _) in COLUMNS {
-                            header.col(|ui| {
-                                // Own the full hit area with a widget ID local to this cell.
-                                // The table's enclosing cell response can lose the click.
-                                let cell = ui.max_rect();
-                                let response = ui
-                                    .interact(cell, ui.scope_id().with("sort"), Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        cell,
-                                        2.0,
-                                        ui.visuals().widgets.hovered.weak_bg_fill,
+        let order = self.columns.order;
+        let widths = self.columns.widths;
+        table::horizontal(ui, "port-results", &widths, |ui| {
+            let mut headers = Headers::new(ui, TABLE_ID);
+            self.columns
+                .builder(ui, TABLE_ID, &COLUMNS)
+                .header(row_h, |mut header| {
+                    for (position, i) in order.into_iter().enumerate() {
+                        let (col, title, ..) = COLUMNS[i];
+                        header.col(|ui| {
+                            headers.cell(
+                                ui,
+                                position,
+                                i,
+                                title,
+                                (col == self.sort).then_some(self.descending),
+                                self.filters[i].is_active(),
+                                lang,
+                            );
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(row_h, rows.len(), |mut row| {
+                        let data = &rows[row.index()];
+                        for i in order {
+                            row.col(|ui| match COLUMNS[i].0 {
+                                col @ (Col::Port | Col::Pid) => {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(data.text(col)).monospace(),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                }
+                                Col::Protocol => {
+                                    ui.add(egui::Label::new(data.protocol).selectable(false));
+                                }
+                                Col::Address => {
+                                    let text = address_text(data.endpoint);
+                                    let endpoint = fmt_endpoint(&data.endpoint);
+                                    let side = data.flow.map(|c| {
+                                        if data.endpoint == c.key.local {
+                                            t("Local endpoint", "Локальная точка")
+                                        } else {
+                                            t("Remote endpoint", "Удалённая точка")
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&text).monospace())
+                                            .selectable(false)
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(
+                                        side.map_or_else(
+                                            || endpoint.clone(),
+                                            |side| format!("{side}: {endpoint}"),
+                                        ),
                                     );
                                 }
-                                ui.strong(title);
-                                if col == self.sort {
-                                    let at = egui::pos2(cell.right() - 6.0, cell.center().y);
-                                    super::paint_sort_arrow(ui, at, 8.0, self.descending);
+                                Col::State => {
+                                    let v = ui.visuals();
+                                    let color = data.flow.map_or(v.warn_fg_color, |c| {
+                                        flow_color(v, c).unwrap_or_else(|| v.text_color())
+                                    });
+                                    ui.add(
+                                        egui::Label::new(RichText::new(data.state).color(color))
+                                            .selectable(false)
+                                            .truncate(),
+                                    );
                                 }
-                                if response.clicked() {
-                                    sort_by = Some(col);
+                                Col::Process => {
+                                    let text = data.process.map_or_else(
+                                        || RichText::new(t("Unavailable", "Недоступен")).weak(),
+                                        |p| {
+                                            RichText::new(&p.name).color(accent_color(ui.visuals()))
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(text).selectable(false).truncate());
                                 }
                             });
                         }
-                    })
-                    .body(|body| {
-                        body.rows(row_h, rows.len(), |mut row| {
-                            let data = &rows[row.index()];
-                            let numbered = |ui: &mut egui::Ui, value: u32| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.monospace(if value == 0 {
-                                        "—".into()
-                                    } else {
-                                        value.to_string()
-                                    });
-                                });
+                        let response = row.response();
+                        if response.clicked() {
+                            action = data
+                                .target()
+                                .map(|(id, flow)| Investigate::Details(id, flow));
+                        }
+                        if response.secondary_clicked() {
+                            self.menu_target = data.target();
+                        }
+                        response.context_menu(|ui| {
+                            // The row at this index can move while the menu is open.
+                            let Some((id, flow)) = &self.menu_target else {
+                                ui.weak(t("Owner unavailable", "Владелец неизвестен"));
+                                return;
                             };
-                            row.col(|ui| numbered(ui, u32::from(data.endpoint.port())));
-                            row.col(|ui| {
-                                ui.label(data.protocol);
-                            });
-                            row.col(|ui| {
-                                let text = address_text(data.endpoint);
-                                let endpoint = fmt_endpoint(&data.endpoint);
-                                let side = data.flow.map(|c| {
-                                    if data.endpoint == c.key.local {
-                                        t("Local endpoint", "Локальная точка")
-                                    } else {
-                                        t("Remote endpoint", "Удалённая точка")
-                                    }
-                                });
-                                ui.add(
-                                    egui::Label::new(RichText::new(&text).monospace())
-                                        .selectable(false)
-                                        .truncate(),
-                                )
-                                .on_hover_text(side.map_or_else(
-                                    || endpoint.clone(),
-                                    |side| format!("{side}: {endpoint}"),
+                            if let Some(&i) = snap.index.get(id) {
+                                action =
+                                    investigation_menu(ui, &snap.procs[i].proc, flow.clone(), lang);
+                            } else {
+                                ui.weak(t(
+                                    "Process instance no longer available",
+                                    "Экземпляр процесса больше недоступен",
                                 ));
-                            });
-                            row.col(|ui| {
-                                let v = ui.visuals();
-                                let color = data.flow.map_or(v.warn_fg_color, |c| {
-                                    flow_color(v, c).unwrap_or_else(|| v.text_color())
-                                });
-                                ui.colored_label(color, data.state);
-                            });
-                            row.col(|ui| numbered(ui, data.pid));
-                            row.col(|ui| {
-                                let text = data.process.map_or_else(
-                                    || RichText::new(t("Unavailable", "Недоступен")).weak(),
-                                    |p| RichText::new(&p.name).color(accent_color(ui.visuals())),
-                                );
-                                ui.add(egui::Label::new(text).selectable(false).truncate());
-                            });
-                            let response = row.response();
-                            if response.clicked() {
-                                action = data
-                                    .target()
-                                    .map(|(id, flow)| Investigate::Details(id, flow));
                             }
-                            if response.secondary_clicked() {
-                                self.menu_target = data.target();
-                            }
-                            response.context_menu(|ui| {
-                                // The row at this index can move while the menu is open.
-                                let Some((id, flow)) = &self.menu_target else {
-                                    ui.weak(t("Owner unavailable", "Владелец неизвестен"));
-                                    return;
-                                };
-                                if let Some(&i) = snap.index.get(id) {
-                                    action = investigation_menu(
-                                        ui,
-                                        &snap.procs[i].proc,
-                                        flow.clone(),
-                                        lang,
-                                    );
-                                } else {
-                                    ui.weak(t(
-                                        "Process instance no longer available",
-                                        "Экземпляр процесса больше недоступен",
-                                    ));
-                                }
-                            });
                         });
                     });
-            });
-        if let Some(col) = sort_by {
-            self.select_sort(col);
-            ui.ctx().request_repaint();
-        }
+                });
+            headers.finish(ui, &mut self.columns);
+            if let Some(i) = headers.fit {
+                let (col, title, _, min) = COLUMNS[i];
+                if let Some((clicked, sort, descending)) = self.sort_undo.take() {
+                    if clicked == col {
+                        (self.sort, self.descending) = (sort, descending);
+                    }
+                }
+                let style = if col.numeric() || col == Col::Address {
+                    egui::TextStyle::Monospace
+                } else {
+                    egui::TextStyle::Body
+                };
+                let width = rows
+                    .iter()
+                    .map(|row| table::text_width(ui, row.text(col), style.clone()))
+                    .fold(table::header_width(ui, title), f32::max);
+                self.columns.set_width(i, table::fit(width, min));
+                ui.ctx().request_repaint();
+            }
+            if let Some(i) = headers.sort {
+                self.select_sort(COLUMNS[i].0);
+                ui.ctx().request_repaint();
+            }
+            for (i, button) in headers.filters.into_iter().enumerate() {
+                if let Some(button) = button {
+                    autofilter::show(&button, |ui, just_opened| {
+                        let (_, title, ..) = COLUMNS[i];
+                        let values = column_values(&endpoints, &self.filters, i);
+                        if autofilter::popup(
+                            ui,
+                            title,
+                            &mut self.filters[i],
+                            Some(&values),
+                            just_opened,
+                            lang,
+                        ) {
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                }
+            }
+        });
         action
     }
 }
 
-fn compare_rows(a: &Row<'_>, b: &Row<'_>, sort: Sort, descending: bool) -> Ordering {
-    let address_key = |row: &Row<'_>| {
-        let scope = match row.endpoint {
-            SocketAddr::V4(_) => 0,
-            SocketAddr::V6(v6) => v6.scope_id(),
-        };
-        (row.endpoint.ip(), scope)
-    };
+fn compare_rows(a: &Row<'_>, b: &Row<'_>, sort: Col, descending: bool) -> Ordering {
     let order = match sort {
-        Sort::Port => a.endpoint.port().cmp(&b.endpoint.port()),
-        Sort::Protocol => a.protocol.cmp(b.protocol),
-        Sort::Address => address_key(a).cmp(&address_key(b)),
-        Sort::State => a.state.cmp(b.state),
-        Sort::Pid => a.pid.cmp(&b.pid),
-        Sort::Process => a.name().cmp(b.name()),
+        Col::Port => a.endpoint.port().cmp(&b.endpoint.port()),
+        Col::Protocol => a.protocol.cmp(b.protocol),
+        Col::Address => address_key(a.endpoint).cmp(&address_key(b.endpoint)),
+        Col::State => a.state.cmp(b.state),
+        Col::Pid => a.pid.cmp(&b.pid),
+        Col::Process => a.name().cmp(b.name()),
     };
     // Keep ties in the same order in either direction, independent of snapshot order.
     let identity = |row: &Row<'_>| {
@@ -308,11 +315,83 @@ fn compare_rows(a: &Row<'_>, b: &Row<'_>, sort: Sort, descending: bool) -> Order
         .then_with(|| a.name().cmp(b.name()))
 }
 
-fn matches_port(port: u16, query: &str) -> bool {
-    query.is_empty() || port.to_string().contains(query)
+fn observed_endpoints(snap: &Snapshot, lang: Language) -> Vec<Row<'_>> {
+    let mut rows: Vec<_> = snap
+        .binds
+        .iter()
+        .map(|b| Row {
+            endpoint: b.local,
+            protocol: protocol(b.proto),
+            state: bind_state(b.proto, lang),
+            pid: b.pid,
+            process: b.proc.as_deref(),
+            flow: None,
+        })
+        .collect();
+    for c in &snap.conns {
+        let local = c.key.local;
+        let remote = c.key.remote;
+        // A missing remote is not an observed socket, and identical ends need only one row.
+        for endpoint in [
+            Some(local),
+            (remote != local && !remote.ip().is_unspecified()).then_some(remote),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            rows.push(Row {
+                endpoint,
+                protocol: protocol(c.key.proto),
+                state: c.state,
+                pid: c.proc.pid,
+                process: Some(&c.proc),
+                flow: Some(c),
+            });
+        }
+    }
+    rows
 }
 
-fn address_text(endpoint: SocketAddr) -> String {
+fn matching_rows<'a, 'f>(
+    rows: &'a [Row<'a>],
+    filters: &'f Filters,
+    skip: Option<usize>,
+) -> impl Iterator<Item = &'a Row<'a>> + use<'a, 'f> {
+    let active: Vec<_> = filters
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| Some(*i) != skip && f.is_active())
+        .map(|(i, f)| (COLUMNS[i].0, f))
+        .collect();
+    rows.iter()
+        .filter(move |r| active.iter().all(|(col, f)| f.admits(&r.text(*col))))
+}
+
+fn column_values(rows: &[Row<'_>], filters: &Filters, i: usize) -> Vec<(String, usize)> {
+    let col = COLUMNS[i].0;
+    autofilter::tally(
+        matching_rows(rows, filters, Some(i)).map(|r| r.text(col)),
+        col.numeric(),
+    )
+}
+
+pub(super) fn number_text(value: u32) -> String {
+    if value == 0 {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+pub(super) fn address_key(endpoint: SocketAddr) -> (std::net::IpAddr, u32) {
+    let scope = match endpoint {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(v6) => v6.scope_id(),
+    };
+    (endpoint.ip(), scope)
+}
+
+pub(super) fn address_text(endpoint: SocketAddr) -> String {
     match endpoint {
         SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
         _ => endpoint.ip().to_string(),
@@ -352,10 +431,10 @@ mod tests {
     fn port_and_pid_use_numeric_order() {
         let a = row("127.0.0.1:80", 4124, "TCP", "Listening");
         let b = row("127.0.0.1:443", 4, "TCP", "Listening");
-        assert_eq!(compare_rows(&a, &b, Sort::Port, false), Ordering::Less);
-        assert_eq!(compare_rows(&a, &b, Sort::Port, true), Ordering::Greater);
-        assert_eq!(compare_rows(&a, &b, Sort::Pid, false), Ordering::Greater);
-        assert_eq!(compare_rows(&a, &b, Sort::Pid, true), Ordering::Less);
+        assert_eq!(compare_rows(&a, &b, Col::Port, false), Ordering::Less);
+        assert_eq!(compare_rows(&a, &b, Col::Port, true), Ordering::Greater);
+        assert_eq!(compare_rows(&a, &b, Col::Pid, false), Ordering::Greater);
+        assert_eq!(compare_rows(&a, &b, Col::Pid, true), Ordering::Less);
     }
 
     #[test]
@@ -363,15 +442,15 @@ mod tests {
         let a = row("10.0.0.2:443", 1, "UDP", "Bound");
         let b = row("10.0.0.10:80", 2, "TCP", "Listening");
         assert_eq!(
-            compare_rows(&a, &b, Sort::Protocol, false),
+            compare_rows(&a, &b, Col::Protocol, false),
             Ordering::Greater
         );
-        assert_eq!(compare_rows(&a, &b, Sort::State, false), Ordering::Less);
-        assert_eq!(compare_rows(&a, &b, Sort::Address, false), Ordering::Less);
+        assert_eq!(compare_rows(&a, &b, Col::State, false), Ordering::Less);
+        assert_eq!(compare_rows(&a, &b, Col::Address, false), Ordering::Less);
 
         let a = row("[fe80::1%2]:443", 1, "TCP", "Listening");
         let b = row("[fe80::1%10]:80", 2, "TCP", "Listening");
-        assert_eq!(compare_rows(&a, &b, Sort::Address, false), Ordering::Less);
+        assert_eq!(compare_rows(&a, &b, Col::Address, false), Ordering::Less);
     }
 
     #[test]
@@ -383,9 +462,8 @@ mod tests {
                 row("10.0.0.1:443", 8, "TCP", "Listening"),
             ];
             let mut input = input;
-            input.sort_unstable_by(|&a, &b| {
-                compare_rows(&rows[a], &rows[b], Sort::Port, descending)
-            });
+            input
+                .sort_unstable_by(|&a, &b| compare_rows(&rows[a], &rows[b], Col::Port, descending));
             input
         };
         assert_eq!(sorted([0, 1, 2], false), [2, 1, 0]);
@@ -393,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn all_headers_sort_on_click_including_whitespace_and_toggle_direction() {
+    fn headers_sort_filter_resize_and_reorder_independently() {
         use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
         let ctx = egui::Context::default();
@@ -421,32 +499,77 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
-            (output, ports.sort, ports.descending)
+            (
+                output,
+                ports.sort,
+                ports.descending,
+                ports.columns.order,
+                ports.columns.widths,
+            )
         };
-        let (output, _, _) = frame(vec![]);
-        for (col, title, _) in COLUMNS {
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (output, ..) = frame(vec![]);
+        for (col, title, ..) in COLUMNS {
             let cell = header_cells(&output, title);
             for (pos, descending) in [
                 (
-                    egui::pos2(cell.right() - 3.0, cell.center().y),
-                    col == Sort::Port,
+                    egui::pos2(cell.left() + 26.0, cell.center().y),
+                    col == Col::Port,
                 ),
                 (
                     egui::pos2(cell.left() + 4.0, cell.center().y),
-                    col != Sort::Port,
+                    col != Col::Port,
                 ),
             ] {
-                let button = |pressed| Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                };
-                frame(vec![Event::PointerMoved(pos), button(true)]);
-                let (_, active, direction) = frame(vec![button(false)]);
+                frame(vec![Event::PointerMoved(pos), press(pos, true)]);
+                let (_, active, direction, ..) = frame(vec![press(pos, false)]);
                 assert_eq!((active, direction), (col, descending));
             }
         }
+
+        let port = header_cells(&output, "Port");
+        let filter = egui::pos2(port.right() - 7.0, port.center().y);
+        frame(vec![Event::PointerMoved(filter), press(filter, true)]);
+        let (_, active, descending, ..) = frame(vec![press(filter, false)]);
+        assert_eq!((active, descending), (Col::Process, true));
+        let (popup, ..) = frame(vec![]);
+        assert!(popup.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Clear Filter")
+        }));
+        frame(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+
+        let edge = egui::pos2(port.right() + 4.0, port.center().y);
+        let wider = edge + egui::vec2(40.0, 0.0);
+        frame(vec![Event::PointerMoved(edge), press(edge, true)]);
+        frame(vec![Event::PointerMoved(wider)]);
+        frame(vec![press(wider, false)]);
+        let (resized, _, _, order, widths) = frame(vec![]);
+        assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+        assert!(widths[0] > port.width() + 30.0);
+
+        let from = header_cells(&resized, "Port").center();
+        let to = header_cells(&resized, "State").right_center() - egui::vec2(6.0, 0.0);
+        frame(vec![Event::PointerMoved(from), press(from, true)]);
+        frame(vec![Event::PointerMoved(to)]);
+        frame(vec![press(to, false)]);
+        let (reordered, active, descending, order, after) = frame(vec![]);
+        assert_eq!((active, descending), (Col::Process, true));
+        assert_eq!(order, [1, 2, 3, 0, 4, 5]);
+        assert_eq!(after, widths);
+        assert!(
+            header_cells(&reordered, "Port").left() > header_cells(&reordered, "State").right()
+        );
     }
 
     #[test]
@@ -461,12 +584,36 @@ mod tests {
     }
 
     #[test]
-    fn port_queries_match_digits_anywhere() {
-        for port in [135, 1080, 5010] {
-            assert!(matches_port(port, "1"));
-        }
-        assert!(matches_port(5010, "010"));
-        assert!(matches_port(443, ""));
-        assert!(!matches_port(443, "1"));
+    fn filters_combine_and_numeric_checklists_follow_other_filters() {
+        let rows = [
+            row("127.0.0.1:80", 10, "TCP", "Listening"),
+            row("127.0.0.2:443", 2, "TCP", "Listening"),
+            row("127.0.0.3:443", 2, "TCP", "Listening"),
+            row("127.0.0.4:443", 10, "UDP", "Bound"),
+            row("127.0.0.5:0", 0, "TCP", "Listening"),
+        ];
+        let index = |col| COLUMNS.iter().position(|&(c, ..)| c == col).unwrap();
+        let (port, protocol, pid) = (index(Col::Port), index(Col::Protocol), index(Col::Pid));
+        let mut filters = Filters::default();
+        filters[protocol].text = "tcp".into();
+        filters[port].text = "43".into();
+        assert_eq!(matching_rows(&rows, &filters, None).count(), 2);
+        assert_eq!(
+            column_values(&rows, &filters, port),
+            [("80".into(), 1), ("443".into(), 2), ("".into(), 1)]
+        );
+        filters[port] = ColumnFilter::default();
+        assert_eq!(
+            column_values(&rows, &filters, pid),
+            [("2".into(), 2), ("10".into(), 1), ("".into(), 1)]
+        );
+        filters[pid].pick.set("2", false);
+        filters[port].pick = autofilter::Pick::Only(["".into()].into());
+        assert_eq!(
+            matching_rows(&rows, &filters, None)
+                .map(|r| r.endpoint)
+                .collect::<Vec<_>>(),
+            [rows[4].endpoint]
+        );
     }
 }

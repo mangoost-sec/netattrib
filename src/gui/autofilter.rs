@@ -169,6 +169,13 @@ pub fn button(
     resp
 }
 
+pub fn show(button: &egui::Response, contents: impl FnOnce(&mut egui::Ui, bool)) {
+    egui::Popup::from_toggle_button_response(button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(280.0)
+        .show(|ui| contents(ui, button.clicked()));
+}
+
 /// The popup's contents for the column `title`. `values` are the column's distinct values among
 /// the rows the other filters leave, with counts; `None` for columns without a useful list
 /// (byte counts). Returns true when the filter changed.
