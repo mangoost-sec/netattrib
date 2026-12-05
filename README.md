@@ -148,7 +148,7 @@ its own private session instead), WFP callouts (would need a signed driver), and
          │ → table | JSONL | CSV│       │ safe)                │      │ SHA-256, signature │
          │ → --log JSONL        │       └──────────┬───────────┘      └────────────────────┘
          └──────────┬───────────┘                  │
-                    └───────────► Dns cache ◄───────┘   passive (DNS-Client, keyed by ip+pid, 1 h)
+                     └───────────► Dns cache ◄───────┘   passive (DNS-Client, by IP; prefer PID, 1 h)
                                      │                  PTR (positive 1 h / negative 10 min)
                                      └─► rdns-0..3 workers (bounded queue 4096, in-flight dedupe)
 ```
@@ -194,9 +194,10 @@ PID as an identity:
    was seen).
 4. **Polling mode.** Tables are read at *t1*, and the process snapshot is taken *after* *t1*, so an
    instance created after *t1* cannot be the owner the table reported.
-5. **Filters and enrichment are instance-bound.** `--filter-pid 4512` pins the instance alive at
-   startup, so a later process that reuses 4512 does not match. The enrichment worker checks the
-   creation time again before it reads a token, so it never reads the owner of a different process.
+5. **PID filters and enrichment account for reuse.** `--filter-pid 4512` pins the instance alive at
+   startup, so a later process that reuses 4512 does not match. If the PID is absent at startup,
+   the CLI warns and matches that PID without a creation-time constraint. The enrichment worker
+   checks creation time again before it reads a token.
 
 Unit tests: `process::tests::pid_reuse_is_resolved_by_generation`,
 `aggregate::tests::unknown_pid_is_deferred_until_process_start`, `filter::tests::pid_bound_to_instance`.
@@ -219,9 +220,10 @@ Access-denied is never fatal. Each field degrades on its own and stays `null` in
 * Capture threads never resolve anything. The ETW callback only records DNS-Client answers into a map.
 * A PTR lookup runs on 4 worker threads behind a **bounded** queue (4096). Lookups are de-duplicated
   while in flight; when the queue is full the lookup is dropped (and counted), not blocked.
-* Caches: passive names for 1 h, keyed by `(ip, pid)`, so two apps hitting the same CDN IP each keep their
-  own name. PTR results are cached for 1 h if found and 10 min if not. Both caches are capped at 100 k
-  entries.
+* Caches: each passive IP entry stores up to four recent name/PID pairs and expires an hour after
+  the last answer. Lookup prefers a name from the requesting PID, then the newest name for that IP
+  regardless of PID, then PTR. PTR results are cached for 1 h if found and 10 min if not.
+  Both caches are capped at 100 k IP entries.
 * The writer may hold records **in arrival order** for at most `--dns-wait-ms` (default 400 ms) while a
   PTR lookup for that record is in flight. The domain then lands on the `open` line, and output order and
   bounded latency are preserved. `close` records always carry it.
@@ -422,8 +424,9 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   *Process flows* scopes the connection table to that instance; other filters still apply.
 * **Process tree** (left, at least 220 px wide). *All / User / System* scopes the tree **and**
   the table by the account a process runs as. *User* means the current user's SID; *System*
-  covers SYSTEM, LOCAL/NETWORK SERVICE and the per-service, DWM and font-driver accounts. When
-  a token cannot be read, session 0 counts as system. In *User*, system processes that are
+  covers SYSTEM, LOCAL/NETWORK SERVICE and the per-service, DWM and font-driver accounts. A failed
+  token lookup classifies a live process as system; before lookup completes or when the process
+  has exited without token data, session 0 counts as system. In *User*, system processes that are
   parents of user processes stay visible, dimmed, to keep the hierarchy. The **process search**
   (Ctrl+F, with a clear `×` inside the box) matches a name, a hosted service, or an exact PID.
   It prunes the tree to the matches, their parents and their children, and highlights and
@@ -565,7 +568,7 @@ The two hashes must match (letter case does not matter).
 
 ```powershell
 cargo build --release          # -> target\release\netattrib.exe (static CRT, no runtime deps)
-cargo test                     # 80 unit tests (parsers, PID reuse, poll/ETW races, state machine, layout, encoders, GUI, signatures)
+cargo test
 powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1   # release zip + SHA-256 in dist\
 ```
 
@@ -610,7 +613,7 @@ result is written to `selftest-result.txt`.
 
 | Area | Status |
 |---|---|
-| Unit tests | 80 passing (plus 2 ignored benchmarks): Kernel-Network decoding (v4/v6, IPv4-mapped, truncation), PID-generation logic, deferral, tombstones, poll/ETW confirmation and promotion, state machine, filters, DNS parsing and caches, JSON/CSV encoding, table/TUI layout at 40–300 columns, GUI process tree (PID reuse), loopback end pairing, self-loopback noise, account scopes (token SID and session fallbacks), tree pruning, column search boxes (domain, remote address, loopback peer in both directions), sort, closed-history retention, public-address check, export schema, UAC argument quoting, Explorer `/select` quoting and launch by absolute path, terminating a real spawned process (including refusing a reused PID), Authenticode results (catalog-signed `cmd.exe`, an unsigned binary, a one-byte-tampered copy of an embedded-signed binary, running MSIX apps signed through their package, manifest publisher parsing), `SetTcpEntry` row byte order and the non-elevated refusal, settings round trip with damaged values, column-width validation, portable-file detection, the unsigned-with-internet-traffic badge rule, column specs, fit-to-contents limits and cell text, AutoFilter tick/untick semantics for live data, text plus ticks, value counting and sorting, column filters combining and each list following the other columns' filters, launching a child process with stale standard handles (re-runs itself in a child process, reproducing the "os error 6" failure without the fix), and the embedded window icon |
+| Unit tests | December 5, 2026: 112 passed, 3 ignored (2 benchmarks and the live Restart Manager test). Coverage includes ETW decoding and polling reconciliation, generation reuse and process trees, DNS, text and structured output, GUI tables and settings, inspection, and native action guards. |
 | Hardening | Verified on the release exe: `dumpbin` shows *Control Flow Guard*, *CET compatible* and *Dependent Load Flag 0800*. With `tdh.dll`, `wintrust.dll` and `iphlpapi.dll` planted beside it, the exe runs normally (before the fix it failed with `0xC0000139`). `Get-ProcessMitigation` reports *UserShadowStack: ON* for the running GUI. Version information and the manifest read back correctly. The aarch64 flags are configured but not build-tested. |
 | Polling path, live | Verified on Windows 11 (build 26300): new-process attribution, listeners, open→close lifecycle, path/user/SID/service enrichment, PTR, Mode B JSON/CSV/text summary, CPU/memory numbers above |
 | ETW path, live | First elevated self-test run (Windows 11 build 26300): 6 of 7 checks passed, with 0 events lost in the kernel. Passing: short-lived capture, local/remote orientation, byte counters (56/928 B per connection), exact attribution, DNS-Client PID attribution and domain correlation through a fake-IP TUN proxy. The failure was the poll/ETW race in §4.5, now fixed and covered by regression tests. **The self-test has not been re-run since the fix.** |
