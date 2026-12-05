@@ -28,3 +28,5 @@ Desktop.ini
 
 # Release packages built by scripts/package-release.ps1
 /dist/
+
+.alta/
