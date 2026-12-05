@@ -19,7 +19,9 @@ mod autofilter;
 mod export;
 mod file_lookup;
 mod inspect;
+mod locale;
 mod native;
+mod ports;
 mod settings;
 mod snapshot;
 
@@ -44,6 +46,7 @@ use crate::process::signature::{Signature, Via};
 use crate::process::Process;
 use crate::util::{human_count, human_duration, iso8601, TICKS_PER_SEC};
 use autofilter::ColumnFilter;
+use locale::{tr, Language};
 use settings::Settings;
 use snapshot::{
     ident, Account, Conn, Control, Ident, Node, Shared, Snapshot, CLOSED_RETENTION, HISTORY_CAP,
@@ -58,12 +61,45 @@ pub struct Info {
     pub etw: bool,
     /// TCP byte counters are captured (ETW without `--no-bytes`).
     pub tcp_bytes: bool,
+    pub hash_images: bool,
     pub elevated: bool,
     pub debug_priv: bool,
     /// Why ETW is off, when it is.
-    pub etw_reason: String,
+    pub etw_reason: EtwUnavailable,
     pub poll_ms: u64,
     pub filter: String,
+}
+
+#[derive(Default)]
+pub enum EtwUnavailable {
+    #[default]
+    None,
+    Disabled,
+    Provider(String, u32),
+    AccessDenied,
+    StartTrace(u32),
+}
+
+impl EtwUnavailable {
+    fn label(&self, lang: Language) -> String {
+        let t = |en, ru| lang.text(en, ru);
+        match self {
+            Self::None => String::new(),
+            Self::Disabled => t("disabled by --no-etw", "отключён параметром --no-etw").into(),
+            Self::Provider(provider, code) => tr!(lang, "enabling {provider} failed (error {code})", "не удалось включить {provider} (ошибка {code})"),
+            Self::AccessDenied => t(
+                "access denied - run elevated (or join 'Performance Log Users') for ETW",
+                "доступ запрещён: для ETW нужны повышенные права или членство в группе «Пользователи журналов производительности»",
+            ).into(),
+            Self::StartTrace(code) => tr!(lang, "StartTrace failed (error {code})", "сбой StartTrace (ошибка {code})"),
+        }
+    }
+}
+
+impl std::fmt::Display for EtwUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label(Language::English))
+    }
 }
 
 /// Runs the window on the calling thread until it is closed (or Ctrl+C in the console).
@@ -85,17 +121,12 @@ pub fn run(
         control.clone(),
         repaint.clone(),
     );
-    let title = if info.elevated {
-        "netattrib (Administrator)"
-    } else {
-        "netattrib"
-    };
     // Window geometry and settings persist; see settings.rs for where.
     let portable = settings::portable_file();
     let settings_file = settings::location(portable.as_deref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(title)
+            .with_title("netattrib")
             .with_icon(Arc::new(window_icon()))
             .with_inner_size(initial_size())
             .with_min_inner_size([760.0, 420.0]),
@@ -107,6 +138,14 @@ pub fn run(
         options,
         Box::new(move |cc| {
             let _ = repaint.set(cc.egui_ctx.clone());
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                cc.egui_ctx.style_mut_of(theme, |style| {
+                    let v = &mut style.visuals;
+                    v.hyperlink_color = accent_color(v);
+                    v.error_fg_color = lifecycle_color(v, false);
+                    v.warn_fg_color = caution_color(v);
+                });
+            }
             Ok(Box::new(App::new(
                 shared,
                 control,
@@ -248,6 +287,7 @@ const TREE_INDENT: f32 = 14.0;
 #[derive(Clone, PartialEq)]
 struct RowsKey {
     seq: u64,
+    language: Language,
     hide_noise: bool,
     scope: Scope,
     selected: Option<Ident>,
@@ -259,6 +299,7 @@ struct RowsKey {
 }
 
 enum RowAction {
+    Investigate(Investigate),
     Copy(String),
     Select(Ident),
     OpenUrl(String),
@@ -270,10 +311,18 @@ enum RowAction {
 }
 
 enum NodeAction {
-    Copy(String),
+    Investigate(Investigate),
     ShowInExplorer(String),
     VirusTotal(Arc<Process>),
     Terminate(KillTarget),
+}
+
+#[derive(Clone)]
+enum Investigate {
+    Details(Ident, Option<RowRef>),
+    Flows(Ident),
+    FindHolders(String),
+    Copy(String),
 }
 
 /// A connection that stays identifiable across refreshes (rows are re-sorted every second).
@@ -335,9 +384,13 @@ struct App {
     selected: Option<Ident>,
     include_descendants: bool,
     center_view: CenterView,
-    port_query: String,
+    ports: ports::Ports,
     file_lookup: file_lookup::FileLookup,
+    language: Language,
+    settings_open: bool,
+    title_language: Option<Language>,
     inspected_flow: Option<RowRef>,
+    process_details: inspect::Inspector,
     collapsed: HashSet<Ident>,
     sort: Col,
     descending: bool,
@@ -417,9 +470,13 @@ impl App {
             selected: None,
             include_descendants: true,
             center_view: CenterView::Connections,
-            port_query: String::new(),
+            ports: ports::Ports::default(),
             file_lookup: file_lookup::FileLookup::default(),
+            language: saved.language,
+            settings_open: false,
+            title_language: None,
             inspected_flow: None,
+            process_details: inspect::Inspector::default(),
             collapsed: HashSet::new(),
             sort: Col::Process,
             descending: false,
@@ -459,6 +516,7 @@ impl App {
             keep_history: self.keep_history,
             network_only: self.network_only,
             scope: self.scope,
+            language: self.language,
             column_widths: self.col_widths,
         }
     }
@@ -467,9 +525,69 @@ impl App {
         self.message = Some((text.into(), error, Instant::now()));
     }
 
+    fn investigate(&mut self, action: Investigate, ctx: &egui::Context) {
+        match action {
+            Investigate::Details(id, flow) => {
+                self.selected = Some(id);
+                self.inspected_flow = flow;
+            }
+            Investigate::Flows(id) => {
+                self.selected = Some(id);
+                self.inspected_flow = None;
+                self.center_view = CenterView::Connections;
+                self.include_descendants = false;
+            }
+            Investigate::FindHolders(path) => {
+                self.center_view = CenterView::Files;
+                self.file_lookup.submit(path, ctx);
+            }
+            Investigate::Copy(text) => ctx.copy_text(text),
+        }
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.settings_open {
+            return;
+        }
+        let previous = self.language;
+        let t = |en, ru| previous.text(en, ru);
+        let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
+            ui.set_min_width(260.0);
+            ui.heading(t("Settings", "Настройки"));
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(t("Language", "Язык"));
+                ui.selectable_value(&mut self.language, Language::English, "English");
+                ui.selectable_value(&mut self.language, Language::Russian, "Русский");
+            });
+            ui.add_space(6.0);
+            ui.button(t("Done", "Готово")).clicked()
+        });
+        if self.language != previous {
+            self.message = None;
+            // Loopback descriptions are shown and filtered as text in this column.
+            self.filters[column_index(Col::Domain)] = ColumnFilter::default();
+            self.filters_version += 1;
+            if let Some(storage) = frame.storage_mut() {
+                self.settings().save(storage);
+                storage.flush();
+            }
+        }
+        if modal.inner || modal.should_close() {
+            self.settings_open = false;
+        }
+    }
+
     fn open_url(&mut self, url: &str) {
         if let Err(e) = native::open_url(url) {
-            self.notify(format!("Cannot open the browser: {}", e), true);
+            self.notify(
+                tr!(
+                    self.language,
+                    "Cannot open the browser: {e}",
+                    "Не удалось открыть браузер: {e}"
+                ),
+                true,
+            );
         }
     }
 
@@ -481,32 +599,72 @@ impl App {
             self.open_url(&virustotal_file(h));
             return;
         }
-        self.notify(format!("Computing the SHA-256 of {}…", p.name), false);
+        let lang = self.language;
+        self.notify(
+            tr!(
+                lang,
+                "Computing the SHA-256 of {}…",
+                "Вычисление SHA-256 для {}…",
+                p.name
+            ),
+            false,
+        );
         let (tx, ctx) = (self.notice_tx.clone(), ctx.clone());
         let spawned = std::thread::Builder::new()
             .name("vt-hash".into())
             .spawn(move || {
                 let digest = Sha256Provider::open()
-                    .ok_or_else(|| "SHA-256 (CNG) is unavailable".to_string())
+                    .ok_or_else(|| {
+                        lang.text("SHA-256 (CNG) is unavailable", "SHA-256 (CNG) недоступен")
+                            .to_string()
+                    })
                     .and_then(|prov| prov.hash_file(&p.path).map_err(|e| e.to_string()));
                 let notice = match digest {
                     Ok(h) => {
                         let url = virustotal_file(&h);
                         let _ = p.sha256.set(Some(h));
                         match native::open_url(&url) {
-                            Ok(()) => {
-                                (format!("Opened the VirusTotal report of {}", p.name), false)
-                            }
-                            Err(e) => (format!("Cannot open the browser: {}", e), true),
+                            Ok(()) => (
+                                tr!(
+                                    lang,
+                                    "Opened the VirusTotal report of {}",
+                                    "Открыт отчёт VirusTotal для {}",
+                                    p.name
+                                ),
+                                false,
+                            ),
+                            Err(e) => (
+                                tr!(
+                                    lang,
+                                    "Cannot open the browser: {e}",
+                                    "Не удалось открыть браузер: {e}"
+                                ),
+                                true,
+                            ),
                         }
                     }
-                    Err(e) => (format!("Cannot hash {}: {}", p.path, e), true),
+                    Err(e) => (
+                        tr!(
+                            lang,
+                            "Cannot hash {}: {e}",
+                            "Не удалось вычислить хеш {}: {e}",
+                            p.path
+                        ),
+                        true,
+                    ),
                 };
                 let _ = tx.send(notice);
                 ctx.request_repaint();
             });
         if let Err(e) = spawned {
-            self.notify(format!("Cannot hash the executable: {}", e), true);
+            self.notify(
+                tr!(
+                    lang,
+                    "Cannot hash the executable: {e}",
+                    "Не удалось вычислить хеш файла: {e}"
+                ),
+                true,
+            );
         }
     }
 
@@ -518,8 +676,19 @@ impl App {
         }
         match native::relaunch_elevated() {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(1223) => self.notify("Elevation was cancelled", false),
-            Err(e) => self.notify(format!("Could not restart elevated (error {})", e), true),
+            Err(1223) => self.notify(
+                self.language
+                    .text("Elevation was cancelled", "Повышение прав отменено"),
+                false,
+            ),
+            Err(e) => self.notify(
+                tr!(
+                    self.language,
+                    "Could not restart elevated (error {e})",
+                    "Не удалось перезапустить с повышенными правами (ошибка {e})"
+                ),
+                true,
+            ),
         }
     }
 
@@ -608,6 +777,7 @@ impl App {
 
         let rows_key = RowsKey {
             seq: snap.seq,
+            language: self.language,
             hide_noise: self.hide_noise,
             scope: self.scope,
             selected: self.selected,
@@ -634,54 +804,61 @@ impl App {
             .filter(|c| c.closed.is_some())
             .count();
         let info = self.info.clone();
+        let lang = self.language;
         let settings_file = self.settings_file.clone();
         let settings_file = settings_file.as_deref();
-        let (mut export, mut restart, mut status_w) = (false, false, self.status_w);
         // Widths measured last frame decide between one row and two; a row that does not fit
-        // would make the controls run into the status.
+        // gets a separate status line. Wrap the toolbar if its contents just changed.
         let one_row =
             ui.available_width() >= self.controls_w + self.status_w + ui.spacing().item_spacing.x;
-        if one_row {
+        let (export, restart) = if one_row {
             egui::Sides::new().shrink_left().show(
                 ui,
-                |ui| export = self.toolbar(ui, closed_rows),
                 |ui| {
-                    restart = capture_status(ui, &info, settings_file);
-                    status_w = ui.min_rect().width();
+                    ui.horizontal_wrapped(|ui| self.toolbar(ui, closed_rows))
+                        .inner
                 },
-            );
+                |ui| capture_status(ui, &info, settings_file, lang),
+            )
         } else {
-            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                restart = capture_status(ui, &info, settings_file);
-                status_w = ui.min_rect().width();
-            });
-            ui.horizontal(|ui| export = self.toolbar(ui, closed_rows));
-        }
-        self.status_w = status_w;
+            let restart = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    capture_status(ui, &info, settings_file, lang)
+                })
+                .inner;
+            let export = ui
+                .horizontal_wrapped(|ui| self.toolbar(ui, closed_rows))
+                .inner;
+            (export, restart)
+        };
+        self.status_w = restart.1;
         if export {
             self.export();
         }
-        self.restart |= restart;
+        self.restart |= restart.0;
     }
 
     /// Toggles and buttons, left to right. Returns true when "Export…" was clicked. Records how
     /// much room they take. (Filtering by address, domain, state... is done from the column
     /// headers.)
     fn toolbar(&mut self, ui: &mut egui::Ui, closed_rows: usize) -> bool {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
         let x0 = ui.cursor().min.x;
-        ui.checkbox(&mut self.hide_noise, "Hide background noise")
-            .on_hover_text(
+        ui.checkbox(&mut self.hide_noise, t("Hide background noise", "Скрывать фоновый трафик"))
+            .on_hover_text(t(
                 "Hide multicast and broadcast traffic, LAN discovery chatter (NetBIOS 137/138,\n\
                  SSDP 1900, mDNS 5353, LLMNR 5355) and self-loopback: a process talking to\n\
                  itself on 127.0.0.1. Loopback to another process, such as a local proxy,\n\
                  is never hidden.",
-            );
+                "Скрывать широковещательный и многоадресный трафик, обнаружение устройств в локальной сети (NetBIOS 137/138, SSDP 1900, mDNS 5353, LLMNR 5355) и обращения процесса к самому себе через 127.0.0.1. Обращения к другим локальным процессам, например прокси, остаются видимыми.",
+            ));
         if ui
-            .checkbox(&mut self.keep_history, "Keep closed history")
-            .on_hover_text(format!(
+            .checkbox(&mut self.keep_history, t("Keep closed history", "Хранить закрытые соединения"))
+            .on_hover_text(tr!(lang,
                 "On: closed connections stay in the table (last {} kept).\n\
                  Off: they disappear {} s after closing.",
+                "Вкл.: закрытые соединения остаются в таблице (последние {}).\nВыкл.: они исчезают через {} с после закрытия.",
                 HISTORY_CAP,
                 CLOSED_RETENTION / TICKS_PER_SEC
             ))
@@ -690,17 +867,27 @@ impl App {
             self.control.set_keep_history(self.keep_history);
         }
         if ui
-            .add_enabled(closed_rows > 0, egui::Button::new("Clear history"))
-            .on_hover_text("Remove closed connections from the table now")
+            .add_enabled(
+                closed_rows > 0,
+                egui::Button::new(t("Clear history", "Очистить историю")),
+            )
+            .on_hover_text(t(
+                "Remove closed connections from the table now",
+                "Удалить закрытые соединения из таблицы",
+            ))
             .clicked()
         {
             self.control.clear_history();
         }
         ui.separator();
         let export = ui
-            .button("Export…")
-            .on_hover_text("Save the rows shown in the table as CSV or JSON")
+            .button(t("Export…", "Экспорт…"))
+            .on_hover_text(t(
+                "Save the rows shown in the table as CSV or JSON",
+                "Сохранить отображаемые строки в CSV или JSON",
+            ))
             .clicked();
+        self.settings_open |= ui.button(t("Settings", "Настройки")).clicked();
         let filtered: Vec<&str> = COLUMNS
             .iter()
             .zip(&self.filters)
@@ -710,9 +897,11 @@ impl App {
         if !filtered.is_empty() {
             let accent = autofilter::accent(ui.visuals());
             if ui
-                .button(RichText::new("Clear filters").color(accent))
-                .on_hover_text(format!(
+                .button(RichText::new(t("Clear filters", "Сбросить фильтры")).color(accent))
+                .on_hover_text(tr!(
+                    lang,
                     "Remove the column filters on: {}",
+                    "Сбросить фильтры столбцов: {}",
                     filtered.join(", ")
                 ))
                 .clicked()
@@ -721,14 +910,16 @@ impl App {
                 self.filters_version += 1;
             }
         }
-        self.controls_w = ui.cursor().min.x - x0;
+        self.controls_w = (ui.cursor().min.x - x0).max(ui.min_rect().width());
         export
     }
 
     fn export(&mut self) {
-        let Some(path) =
-            native::save_dialog(&format!("{}.csv", export::default_stem(crate::util::now())))
-        else {
+        let lang = self.language;
+        let Some(path) = native::save_dialog(
+            &format!("{}.csv", export::default_stem(crate::util::now())),
+            lang.text("Export connections", "Экспорт соединений"),
+        ) else {
             return;
         };
         let format = export::Format::for_path(&path);
@@ -736,15 +927,24 @@ impl App {
         let n = rows.len();
         match export::write(&path, format, &rows) {
             Ok(()) => self.notify(
-                format!(
-                    "Exported {} rows as {} to {}",
-                    n,
+                tr!(
+                    lang,
+                    "Exported {n} rows as {} to {}",
+                    "Экспортировано строк: {n}; формат: {}; файл: {}",
                     format.label(),
                     path.display()
                 ),
                 false,
             ),
-            Err(e) => self.notify(format!("Export to {} failed: {}", path.display(), e), true),
+            Err(e) => self.notify(
+                tr!(
+                    lang,
+                    "Export to {} failed: {e}",
+                    "Не удалось экспортировать в {}: {e}",
+                    path.display()
+                ),
+                true,
+            ),
         }
     }
 
@@ -753,29 +953,37 @@ impl App {
     // ------------------------------------------------------------------------------------
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
         let snap = &self.snap;
         let s = &snap.stats;
-        let warn = ui.visuals().warn_fg_color;
+        let lost_color = ui.visuals().error_fg_color;
         let filtered: Vec<&str> = COLUMNS
             .iter()
             .zip(&self.filters)
             .filter(|(_, f)| f.is_active())
             .map(|(&(_, title, ..), _)| title)
             .collect();
-        ui.horizontal(|ui| {
-            ui.label(format!(
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!(
+                lang,
                 "{} of {} connections",
+                "Соединения: {} из {}",
                 self.rows.len(),
                 snap.conns.len()
             ));
             let closed = snap.conns.iter().filter(|c| c.closed.is_some()).count();
             if closed > 0 {
                 ui.weak(if self.keep_history {
-                    format!("({} closed kept, up to {})", closed, HISTORY_CAP)
+                    tr!(
+                        lang,
+                        "({closed} closed kept, up to {HISTORY_CAP})",
+                        "(закрытых: {closed}, предел: {HISTORY_CAP})"
+                    )
                 } else {
-                    format!(
-                        "({} closed in the last {} s)",
-                        closed,
+                    tr!(
+                        lang,
+                        "({closed} closed in the last {} s)",
+                        "(закрытых за последние {} с: {closed})",
                         CLOSED_RETENTION / TICKS_PER_SEC
                     )
                 });
@@ -784,28 +992,59 @@ impl App {
                 ui.separator();
                 ui.colored_label(
                     autofilter::accent(ui.visuals()),
-                    format!("Column filters: {}", filtered.join(", ")),
+                    tr!(
+                        lang,
+                        "Column filters: {}",
+                        "Фильтры столбцов: {}",
+                        filtered.join(", ")
+                    ),
                 );
             }
             ui.separator();
-            ui.label(format!("{} processes", s.procs_alive));
+            ui.label(tr!(lang, "{} processes", "Процессы: {}", s.procs_alive));
             if self.info.etw {
                 ui.separator();
-                ui.label(format!("{} events/s", human_count(s.events_per_sec)));
-                let lost = RichText::new(format!("{} lost", human_count(s.etw_lost)));
+                ui.label(tr!(
+                    lang,
+                    "{} events/s",
+                    "{} событий/с",
+                    human_count(s.events_per_sec)
+                ));
+                let lost = RichText::new(tr!(
+                    lang,
+                    "{} lost",
+                    "Потеряно: {}",
+                    human_count(s.etw_lost)
+                ));
                 ui.label(if s.etw_lost > 0 {
-                    lost.color(warn)
+                    lost.color(lost_color)
                 } else {
                     lost
                 })
-                .on_hover_text("Events the kernel dropped before delivery");
+                .on_hover_text(lang.text(
+                    "Events the kernel dropped before delivery",
+                    "События, отброшенные ядром до доставки",
+                ));
             }
             if s.dropped > 0 {
                 ui.separator();
-                ui.colored_label(warn, format!("{} records dropped", human_count(s.dropped)));
+                ui.colored_label(
+                    lost_color,
+                    tr!(
+                        lang,
+                        "{} records dropped",
+                        "Отброшено записей: {}",
+                        human_count(s.dropped)
+                    ),
+                );
             }
             ui.separator();
-            ui.label(format!("up {}", human_duration(s.uptime)));
+            ui.label(tr!(
+                lang,
+                "up {}",
+                "Время работы: {}",
+                human_duration(s.uptime)
+            ));
             if let Some((text, error, _)) = &self.message {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let color = if *error {
@@ -824,14 +1063,25 @@ impl App {
     // ------------------------------------------------------------------------------------
 
     fn process_tree(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
         let snap = self.snap.clone();
         egui::Sides::new().shrink_left().truncate().show(
             ui,
             |ui| {
-                ui.strong(format!("Processes ({})", snap.stats.procs_alive));
+                ui.strong(tr!(
+                    lang,
+                    "Processes ({})",
+                    "Процессы ({})",
+                    snap.stats.procs_alive
+                ));
             },
             |ui| {
-                if ui.small_button("−").on_hover_text("Collapse all").clicked() {
+                if ui
+                    .small_button("−")
+                    .on_hover_text(t("Collapse all", "Свернуть все"))
+                    .clicked()
+                {
                     self.collapsed = snap
                         .procs
                         .iter()
@@ -839,7 +1089,11 @@ impl App {
                         .map(|n| ident(&n.proc))
                         .collect();
                 }
-                if ui.small_button("+").on_hover_text("Expand all").clicked() {
+                if ui
+                    .small_button("+")
+                    .on_hover_text(t("Expand all", "Развернуть все"))
+                    .clicked()
+                {
                     self.collapsed.clear();
                 }
             },
@@ -847,46 +1101,86 @@ impl App {
 
         ui.horizontal(|ui| {
             for (scope, label, tip) in [
-                (Scope::All, "All", "Every process"),
-                (Scope::User, "User", "Processes running as the current user"),
+                (
+                    Scope::All,
+                    t("All", "Все"),
+                    t("Every process", "Все процессы"),
+                ),
+                (
+                    Scope::User,
+                    t("User", "Пользователь"),
+                    t(
+                        "Processes running as the current user",
+                        "Процессы текущего пользователя",
+                    ),
+                ),
                 (
                     Scope::System,
-                    "System",
-                    "SYSTEM, LOCAL SERVICE, NETWORK SERVICE and per-service accounts",
+                    t("System", "Система"),
+                    t(
+                        "SYSTEM, LOCAL SERVICE, NETWORK SERVICE and per-service accounts",
+                        "SYSTEM, LOCAL SERVICE, NETWORK SERVICE и отдельные учётные записи служб",
+                    ),
                 ),
             ] {
                 ui.selectable_value(&mut self.scope, scope, label)
-                    .on_hover_text(format!("{tip}. Applies to the tree and the table."));
+                    .on_hover_text(tr!(
+                        lang,
+                        "{tip}. Applies to the tree and the table.",
+                        "{tip}. Применяется к дереву и таблице."
+                    ));
             }
         });
         let search = search_box(
             ui,
             &mut self.proc_query,
-            "Find process or PID  (Ctrl+F)",
+            t(
+                "Find process or PID  (Ctrl+F)",
+                "Найти процесс или PID  (Ctrl+F)",
+            ),
             ui.available_width(),
+            lang,
         );
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             search.request_focus();
         }
-        search.on_hover_text(
+        search.on_hover_text(t(
             "Shows only matching processes (name, service or exact PID) with their parents\n\
              and children. The table changes only when you click a process.",
-        );
-        ui.checkbox(&mut self.network_only, "Only with connections")
-            .on_hover_text("Hide processes without connections (or history) in their subtree");
+            "Показывает совпадения по имени процесса, службе или точному PID вместе с их родителями и потомками. Таблица меняется только при выборе процесса.",
+        ));
+        ui.checkbox(
+            &mut self.network_only,
+            t("Only with connections", "Только с соединениями"),
+        )
+        .on_hover_text(t(
+            "Hide processes without connections (or history) in their subtree",
+            "Скрыть процессы, у которых нет соединений или истории во всём поддереве",
+        ));
         if let Some(&i) = self.selected.and_then(|id| snap.index.get(&id)) {
             let p = &snap.procs[i].proc;
             egui::Sides::new().shrink_left().truncate().show(
                 ui,
                 |ui| {
                     ui.label(
-                        RichText::new(format!("Table: {} ({}) + children", p.name, p.pid)).strong(),
+                        RichText::new(if self.include_descendants {
+                            tr!(
+                                lang,
+                                "Table: {} ({}) + children",
+                                "Таблица: {} ({}) и потомки",
+                                p.name,
+                                p.pid
+                            )
+                        } else {
+                            tr!(lang, "Table: {} ({})", "Таблица: {} ({})", p.name, p.pid)
+                        })
+                        .strong(),
                     );
                 },
                 |ui| {
                     if ui
                         .small_button("×")
-                        .on_hover_text("Show all processes")
+                        .on_hover_text(t("Show all processes", "Показать все процессы"))
                         .clicked()
                     {
                         self.selected = None;
@@ -910,10 +1204,13 @@ impl App {
                 area = area.vertical_scroll_offset(y.max(0.0));
             }
         }
-        area.show_rows(ui, row_h, lines.len(), |ui, range| {
-            for &(i, depth) in &lines[range] {
-                self.tree_line(ui, &snap.procs[i], i, depth);
-            }
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            area.show_rows(ui, row_h, lines.len(), |ui, range| {
+                for &(i, depth) in &lines[range] {
+                    self.tree_line(ui, &snap.procs[i], i, depth);
+                }
+            });
         });
     }
 
@@ -934,6 +1231,7 @@ impl App {
     }
 
     fn tree_line(&mut self, ui: &mut egui::Ui, node: &Node, i: usize, depth: usize) {
+        let lang = self.language;
         let p = &node.proc;
         let id = ident(p);
         let good = good_color(ui.visuals());
@@ -941,6 +1239,9 @@ impl App {
         // Ids from the process identity, not the line's position: lines shift as processes
         // come and go, and an open context menu must stay with the process it was opened on.
         ui.push_id(id, |ui| {
+            // Virtual rows have a fixed height. Let a wide row grow the horizontal
+            // scroll area instead of wrapping a badge or splitting the name and PID.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * TREE_INDENT);
                 let toggle_w = ui.spacing().icon_width;
@@ -970,10 +1271,10 @@ impl App {
 
                 let active = self.active[i];
                 let mut text = RichText::new(format!("{}  {}", p.name, p.pid)).monospace();
-                if active > 0 {
+                if !p.is_alive() {
+                    text = text.color(exited_process_color(ui.visuals()));
+                } else if active > 0 {
                     text = text.strong().color(good);
-                } else if !p.is_alive() {
-                    text = text.weak().strikethrough();
                 } else if !self.scope.admits(node.account) {
                     // Shown only as the parent of something in scope.
                     text = text.weak();
@@ -984,31 +1285,46 @@ impl App {
                 let selected = self.selected == Some(id);
                 let resp = ui
                     .add(egui::Button::selectable(selected, text))
-                    .on_hover_ui(|ui| process_tooltip(ui, node));
+                    .on_hover_ui(|ui| process_tooltip(ui, node, self.language));
                 if resp.clicked() {
                     self.selected = if selected { None } else { Some(id) };
+                    self.include_descendants = true;
                     self.inspected_flow = None;
                 }
-                resp.context_menu(|ui| action = process_menu(ui, p));
+                resp.context_menu(|ui| action = process_menu(ui, p, self.language));
+                if !p.is_alive() {
+                    inspect::lifecycle(ui, false, self.language);
+                }
                 if self.external[i] > 0 {
                     if let Some(sig) = untrusted(p) {
-                        signature_badge(ui, sig);
+                        warning_icon(ui, signature_color(ui.visuals(), sig))
+                            .on_hover_text(signature_warning(sig, self.language));
                     }
                 }
                 if active > 0 {
                     ui.label(RichText::new(active.to_string()).small().color(good))
-                        .on_hover_text("Active connections");
+                        .on_hover_text(lang.text("Active connections", "Активные соединения"));
                 } else if !open && self.subtree[i] > 0 {
                     ui.weak(format!("+{}", self.subtree[i]))
-                        .on_hover_text("Connections in collapsed child processes");
+                        .on_hover_text(lang.text(
+                            "Connections in collapsed child processes",
+                            "Соединения свёрнутых дочерних процессов",
+                        ));
                 }
             })
         });
         match action {
-            Some(NodeAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(NodeAction::Investigate(action)) => self.investigate(action, ui.ctx()),
             Some(NodeAction::ShowInExplorer(path)) => {
                 if let Err(e) = native::show_in_explorer(&path) {
-                    self.notify(format!("Cannot open Explorer: {}", e), true);
+                    self.notify(
+                        tr!(
+                            lang,
+                            "Cannot open Explorer: {e}",
+                            "Не удалось открыть Проводник: {e}"
+                        ),
+                        true,
+                    );
                 }
             }
             Some(NodeAction::VirusTotal(p)) => self.check_hash(p, ui.ctx()),
@@ -1041,11 +1357,11 @@ impl App {
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
         let snap = self.snap.clone();
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let weak = ui.visuals().weak_text_color();
-        let closed_color = ui.visuals().error_fg_color;
-        let local_color = local_color(ui.visuals());
         let mut sort_by = None;
         let mut fit = None;
         let mut action = None;
@@ -1091,20 +1407,22 @@ impl App {
                             col == Col::Proto,
                             sorted,
                             filtered,
+                            lang,
                         ));
                     });
                     let resp = match col {
                         Col::Sent | Col::Recv => resp.on_hover_text(
-                            "Bytes since monitoring started (ETW). — = not captured",
+                            t("Bytes since monitoring started (ETW). — = not captured", "Байты с начала наблюдения (ETW). — означает, что данные не собраны"),
                         ),
                         Col::Domain => resp.on_hover_text(
-                            "The name this process resolved (DNS-Client ETW), else reverse DNS.\n\
-                             Loopback rows show the local process at the other end instead.",
+                            t("The name this process resolved (DNS-Client ETW), else reverse DNS.\n\
+                             Loopback rows show the local process at the other end instead.", "Имя, разрешённое этим процессом (DNS-Client ETW), либо результат обратного DNS.\nДля локальных соединений показан процесс на другом конце."),
                         ),
-                        Col::State => resp.on_hover_text(format!(
+                        Col::State => resp.on_hover_text(tr!(lang,
                             "TCP state, or for loopback connections:\n\
                              {}  connecting to a local proxy or service\n\
                              {}  the local proxy or service accepting it",
+                            "Состояние TCP либо обозначение локального соединения:\n{}  обращение к локальному прокси или службе\n{}  входящее соединение у локального прокси или службы",
                             STATE_PROXY, STATE_LOCAL_IN
                         )),
                         _ => resp,
@@ -1123,9 +1441,7 @@ impl App {
                     let recent = !closed && snap.taken.saturating_sub(c.last_activity) < RECENT;
                     let styled = |s: &str| {
                         let t = RichText::new(s);
-                        if closed {
-                            t.color(weak)
-                        } else if recent {
+                        if recent {
                             t.strong()
                         } else {
                             t
@@ -1145,11 +1461,11 @@ impl App {
                         if is_public(c.key.remote.ip()) {
                             if let Some(sig) = untrusted(&c.proc) {
                                 let color = signature_color(ui.visuals(), sig);
-                                warning_icon(ui, color).on_hover_text(signature_warning(sig));
+                                warning_icon(ui, color).on_hover_text(signature_warning(sig, self.language));
                             }
                         }
-                        cell(ui, styled(&c.proc.name))
-                            .on_hover_ui(|ui| process_tooltip(ui, &snap.procs[c.node]));
+                        cell(ui, styled(&c.proc.name).color(if closed { weak } else { accent_color(ui.visuals()) }))
+                            .on_hover_ui(|ui| process_tooltip(ui, &snap.procs[c.node], self.language));
                     });
                     row.col(|ui| num(ui, &c.proc.pid.to_string()));
                     row.col(|ui| {
@@ -1162,19 +1478,19 @@ impl App {
                         (Some((name, src)), _) => {
                             cell(ui, styled(name)).on_hover_text(match src {
                                 DomainSource::DnsClient => {
-                                    "Resolved by this process (DNS-Client ETW)"
+                                    t("Resolved by this process (DNS-Client ETW)", "Разрешено этим процессом (DNS-Client ETW)")
                                 }
-                                DomainSource::Ptr => "Reverse DNS (PTR) lookup",
+                                DomainSource::Ptr => t("Reverse DNS (PTR) lookup", "Обратный DNS-запрос (PTR)"),
                             });
                         }
                         (None, Some(link)) => {
-                            cell(ui, styled(&link.label()).italics()).on_hover_text(
+                            cell(ui, styled(&link.label(lang)).italics()).on_hover_text(
                                 if link.inbound {
-                                    "Accepted loopback connection from this local process"
+                                    t("Accepted loopback connection from this local process", "Принято локальное соединение от этого процесса")
                                 } else {
-                                    "Loopback connection to a local proxy or service owned by\n\
+                                    t("Loopback connection to a local proxy or service owned by\n\
                                      this process. The proxy decides the real destination:\n\
-                                     its own connections show where the traffic went."
+                                     its own connections show where the traffic went.", "Соединение с локальным прокси или службой этого процесса.\nПрокси выбирает фактический адрес назначения: его соединения показывают, куда ушёл трафик.")
                                 },
                             );
                         }
@@ -1186,18 +1502,19 @@ impl App {
                         ui.centered_and_justified(|ui| cell(ui, styled(c.key.proto_label())));
                     });
                     row.col(|ui| {
-                        let state = if closed {
-                            RichText::new(c.state).color(closed_color)
-                        } else if c.link.is_some() {
-                            styled(c.state).color(local_color)
-                        } else {
-                            styled(c.state)
+                        let mut state = styled(c.state);
+                        if let Some(color) = flow_color(ui.visuals(), c) {
+                            state = state.color(color);
+                        }
+                        let direction = match c.dir {
+                            crate::model::Direction::Outbound => t("outbound", "исходящее"),
+                            crate::model::Direction::Inbound => t("inbound", "входящее"),
+                            crate::model::Direction::Unknown => t("unknown", "неизвестно"),
                         };
-                        cell(ui, state).on_hover_text(format!(
-                            "Socket state: {} · direction: {}{}",
+                        cell(ui, state).on_hover_text(tr!(lang,
+                            "Socket state: {} · direction: {direction}{}", "Состояние сокета: {} · направление: {direction}{}",
                             c.tcp_state,
-                            c.dir.label(),
-                            if closed { " · closed" } else { "" }
+                            if closed { t(" · closed", " · закрыто") } else { "" }
                         ));
                     });
                     row.col(|ui| num(ui, &bytes(c.tx)));
@@ -1217,7 +1534,7 @@ impl App {
                         if let Some(target) = menu_target.as_ref().and_then(|r| r.find(&snap)) {
                             action = self.row_menu(ui, target);
                         } else {
-                            ui.label("Connection no longer available");
+                            ui.label(t("Connection no longer available", "Соединение больше недоступно"));
                         }
                     });
                 });
@@ -1264,6 +1581,7 @@ impl App {
             }
         }
         match action {
+            Some(RowAction::Investigate(action)) => self.investigate(action, ui.ctx()),
             Some(RowAction::Copy(text)) => ui.ctx().copy_text(text),
             Some(RowAction::Select(id)) => {
                 self.selected = Some(id);
@@ -1274,12 +1592,23 @@ impl App {
                 local,
                 remote,
                 name,
-            }) => match native::close_tcp(local, remote) {
+            }) => match native::close_tcp(local, remote, lang) {
                 Ok(()) => self.notify(
-                    format!("Closed the connection {} to {} ({})", local, remote, name),
+                    tr!(
+                        lang,
+                        "Closed the connection {local} to {remote} ({name})",
+                        "Соединение {local} → {remote} ({name}) закрыто"
+                    ),
                     false,
                 ),
-                Err(e) => self.notify(format!("Cannot close the connection: {}", e), true),
+                Err(e) => self.notify(
+                    tr!(
+                        lang,
+                        "Cannot close the connection: {e}",
+                        "Не удалось закрыть соединение: {e}"
+                    ),
+                    true,
+                ),
             },
             None => {}
         }
@@ -1287,16 +1616,26 @@ impl App {
 
     /// Right-click menu of a connection row.
     fn row_menu(&self, ui: &mut egui::Ui, c: &Conn) -> Option<RowAction> {
-        let mut action = None;
-        if ui.button("Copy remote IP:port").clicked() {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
+        let mut action = investigation_menu(ui, &c.proc, Some(RowRef::of(c)), self.language)
+            .map(RowAction::Investigate);
+        ui.separator();
+        if ui
+            .button(t("Copy remote IP:port", "Копировать удалённый IP:порт"))
+            .clicked()
+        {
             action = Some(RowAction::Copy(c.remote.clone()));
         }
         if let Some((name, _)) = &c.domain {
-            if ui.button("Copy resolved domain").clicked() {
+            if ui
+                .button(t("Copy resolved domain", "Копировать домен"))
+                .clicked()
+            {
                 action = Some(RowAction::Copy(name.to_string()));
             }
         }
-        if ui.button("Copy row").clicked() {
+        if ui.button(t("Copy row", "Копировать строку")).clicked() {
             action = Some(RowAction::Copy(self.row_text(c)));
         }
         ui.separator();
@@ -1304,20 +1643,25 @@ impl App {
         if ui
             .add_enabled(
                 is_public(ip),
-                egui::Button::new(format!("Look up {} on VirusTotal", ip)),
+                egui::Button::new(tr!(lang, "Look up {ip} on VirusTotal", "Проверить {ip} в VirusTotal")),
             )
-            .on_hover_text("Reputation, passive DNS and WHOIS, in your browser")
-            .on_disabled_hover_text(
+            .on_hover_text(t("Reputation, passive DNS and WHOIS, in your browser", "Репутация, пассивный DNS и WHOIS в браузере"))
+            .on_disabled_hover_text(t(
                 "Not a public address: loopback, private, link-local, or a\n\
                  TUN proxy's fake IP (198.18.0.0/15). Look up the domain instead.",
-            )
+                "Непубличный адрес: локальный, частный, link-local или подставной IP TUN-прокси (198.18.0.0/15). Вместо адреса проверьте домен.",
+            ))
             .clicked()
         {
             action = Some(RowAction::OpenUrl(virustotal_ip(ip)));
         }
         if let Some((name, _)) = &c.domain {
             if ui
-                .button(format!("Look up {} on VirusTotal", name))
+                .button(tr!(
+                    lang,
+                    "Look up {name} on VirusTotal",
+                    "Проверить {name} в VirusTotal"
+                ))
                 .clicked()
             {
                 action = Some(RowAction::OpenUrl(virustotal_domain(name)));
@@ -1325,14 +1669,26 @@ impl App {
         }
         ui.separator();
         if ui
-            .button(format!("Show only {} ({})", c.proc.name, c.proc.pid))
+            .button(tr!(
+                lang,
+                "Show only {} ({})",
+                "Показать только {} ({})",
+                c.proc.name,
+                c.proc.pid
+            ))
             .clicked()
         {
             action = Some(RowAction::Select(ident(&c.proc)));
         }
         if let Some(p) = c.link.as_ref().and_then(|l| l.peer.as_ref()) {
             if ui
-                .button(format!("Show only {} ({})", p.name, p.pid))
+                .button(tr!(
+                    lang,
+                    "Show only {} ({})",
+                    "Показать только {} ({})",
+                    p.name,
+                    p.pid
+                ))
                 .clicked()
             {
                 action = Some(RowAction::Select(ident(p)));
@@ -1346,20 +1702,30 @@ impl App {
             _ => None,
         };
         let why_not = if c.closed.is_some() {
-            Some("The connection is already closed")
+            Some(t(
+                "The connection is already closed",
+                "Соединение уже закрыто",
+            ))
         } else if tcp4.is_none() {
-            Some("Windows can close IPv4 TCP connections only")
+            Some(t(
+                "Windows can close IPv4 TCP connections only",
+                "Windows может закрывать только соединения TCP по IPv4",
+            ))
         } else if !self.info.elevated {
-            Some("Requires administrator rights: use Restart as administrator")
+            Some(t(
+                "Requires administrator rights: use Restart as administrator",
+                "Нужны права администратора: перезапустите от его имени",
+            ))
         } else {
             None
         };
         if ui
-            .add_enabled(why_not.is_none(), egui::Button::new("Close Connection"))
-            .on_hover_text(
+            .add_enabled(why_not.is_none(), egui::Button::new(t("Close Connection", "Закрыть соединение")))
+            .on_hover_text(t(
                 "Drops the connection and resets the remote end.\n\
                  The application may simply reconnect.",
-            )
+                "Разрывает соединение и сбрасывает его на удалённой стороне.\nПриложение может подключиться заново.",
+            ))
             .on_disabled_hover_text(why_not.unwrap_or_default())
             .clicked()
         {
@@ -1399,7 +1765,14 @@ impl App {
                 // Byte counts are too varied to list; the search box still applies.
                 let values = (!matches!(col, Col::Sent | Col::Recv)).then(|| self.column_values(i));
                 let filter = &mut self.filters[i];
-                if autofilter::popup(ui, title, filter, values.as_deref(), just_opened) {
+                if autofilter::popup(
+                    ui,
+                    title,
+                    filter,
+                    values.as_deref(),
+                    just_opened,
+                    self.language,
+                ) {
                     self.filters_version += 1;
                 }
             });
@@ -1417,7 +1790,7 @@ impl App {
         autofilter::tally(
             rows.into_iter().map(|r| {
                 let c = &self.snap.conns[r];
-                cell_text(c, col, counting.known(c))
+                cell_text(c, col, counting.known(c), self.language)
             }),
             col == Col::Pid,
         )
@@ -1453,8 +1826,10 @@ impl App {
                 let flagged = col == Col::Process
                     && is_public(c.key.remote.ip())
                     && untrusted(&c.proc).is_some();
-                measure(cell_text(c, col, self.bytes_known(c)), cell_style.clone())
-                    + if flagged { icon } else { 0.0 }
+                measure(
+                    cell_text(c, col, self.bytes_known(c), self.language),
+                    cell_style.clone(),
+                ) + if flagged { icon } else { 0.0 }
             })
             .fold(header, f32::max);
         fit(widest, min)
@@ -1469,7 +1844,7 @@ impl App {
                 Col::Sent if known => c.tx.to_string(),
                 Col::Recv if known => c.rx.to_string(),
                 Col::Sent | Col::Recv => String::new(),
-                _ => cell_text(c, col, known),
+                _ => cell_text(c, col, known, self.language),
             })
             .collect::<Vec<_>>()
             .join("\t")
@@ -1489,6 +1864,18 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
+        if self.title_language != Some(lang) {
+            let title = if self.info.elevated {
+                t("netattrib (Administrator)", "netattrib (Администратор)")
+            } else {
+                "netattrib"
+            };
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(title.into()));
+            self.title_language = Some(lang);
+        }
         if console::stop_requested() {
             // Ctrl+C in the console the GUI was started from.
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1512,7 +1899,15 @@ impl eframe::App for App {
                         .inspected_flow
                         .as_ref()
                         .and_then(|r| r.inspect(&self.snap));
-                    match inspect::details(ui, &self.snap, i, flow) {
+                    match inspect::details(
+                        ui,
+                        &self.snap,
+                        i,
+                        flow,
+                        lang,
+                        &mut self.process_details,
+                        self.info.hash_images,
+                    ) {
                         inspect::DetailAction::None => {}
                         inspect::DetailAction::Close => {
                             self.selected = None;
@@ -1530,40 +1925,44 @@ impl eframe::App for App {
                 ui.selectable_value(
                     &mut self.center_view,
                     CenterView::Connections,
-                    "Connections",
+                    t("Connections", "Соединения"),
                 );
-                ui.selectable_value(&mut self.center_view, CenterView::Ports, "Port lookup");
-                ui.selectable_value(&mut self.center_view, CenterView::Files, "File lookup");
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::Ports,
+                    t("Port lookup", "Поиск по порту"),
+                );
+                ui.selectable_value(
+                    &mut self.center_view,
+                    CenterView::Files,
+                    t("File lookup", "Поиск по файлу"),
+                );
                 if self.center_view == CenterView::Connections && self.selected.is_some() {
-                    ui.checkbox(&mut self.include_descendants, "Include descendants");
+                    ui.checkbox(
+                        &mut self.include_descendants,
+                        t("Include descendants", "Включать дочерние процессы"),
+                    );
                 }
             });
             ui.separator();
             match self.center_view {
                 CenterView::Connections => self.connection_table(ui),
                 CenterView::Ports => {
-                    if let Some((id, flow)) = inspect::ports(ui, &self.snap, &mut self.port_query) {
-                        self.selected = Some(id);
-                        self.inspected_flow = flow;
+                    if let Some(action) = self.ports.show(ui, &self.snap, lang) {
+                        self.investigate(action, ui.ctx());
                     }
                 }
                 CenterView::Files => {
-                    if let Some(action) = self.file_lookup.show(ui, &self.snap) {
-                        let id = match action {
-                            file_lookup::Action::Details(id) => id,
-                            file_lookup::Action::Flows(id) => {
-                                self.center_view = CenterView::Connections;
-                                self.include_descendants = false;
-                                id
-                            }
-                        };
-                        self.selected = Some(id);
-                        self.inspected_flow = None;
+                    if let Some(action) = self.file_lookup.show(ui, &self.snap, lang) {
+                        self.investigate(action, ui.ctx());
                     }
                 }
             }
         });
+        self.process_details
+            .select(self.selected.filter(|id| self.snap.index.contains_key(id)));
         self.confirm_terminate(ui.ctx());
+        self.show_settings(ui.ctx(), frame);
         if std::mem::take(&mut self.restart) {
             self.restart_elevated(ui.ctx(), frame);
         }
@@ -1572,36 +1971,56 @@ impl eframe::App for App {
 
 impl App {
     fn confirm_terminate(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
+        let t = |en, ru| lang.text(en, ru);
         let Some(target) = self.confirm_kill.clone() else {
             return;
         };
         let (mut terminate, mut cancel) = (false, false);
         let modal = egui::Modal::new(egui::Id::unique("terminate-process")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Terminate process?");
+            ui.heading(t("Terminate process?", "Завершить процесс?"));
             ui.add_space(4.0);
-            ui.label(format!(
+            ui.label(tr!(
+                lang,
                 "{} (PID {}) will be stopped immediately. Unsaved work in it is lost.",
-                target.name, target.id.0
+                "{} (PID {}) будет немедленно остановлен. Несохранённые данные будут потеряны.",
+                target.name,
+                target.id.0
             ));
             ui.add_space(8.0);
             egui::Sides::new().show(
                 ui,
                 |_| {},
                 |ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    let red = RichText::new("Terminate").color(ui.visuals().error_fg_color);
+                    cancel = ui.button(t("Cancel", "Отмена")).clicked();
+                    let red = RichText::new(t("Terminate", "Завершить"))
+                        .color(ui.visuals().error_fg_color);
                     terminate = ui.button(red).clicked();
                 },
             );
         });
         if terminate {
-            match native::terminate_process(target.id.0, target.id.1) {
+            match native::terminate_process(target.id.0, target.id.1, lang) {
                 Ok(()) => self.notify(
-                    format!("Terminated {} ({})", target.name, target.id.0),
+                    tr!(
+                        lang,
+                        "Terminated {} ({})",
+                        "Процесс {} ({}) завершён",
+                        target.name,
+                        target.id.0
+                    ),
                     false,
                 ),
-                Err(e) => self.notify(format!("Cannot terminate {}: {}", target.name, e), true),
+                Err(e) => self.notify(
+                    tr!(
+                        lang,
+                        "Cannot terminate {}: {e}",
+                        "Не удалось завершить {}: {e}",
+                        target.name
+                    ),
+                    true,
+                ),
             }
             self.confirm_kill = None;
         } else if cancel || modal.should_close() {
@@ -1610,43 +2029,100 @@ impl App {
     }
 }
 
-/// Right-click menu of a process in the tree (System Informer style).
-fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>) -> Option<NodeAction> {
+fn investigation_menu(
+    ui: &mut egui::Ui,
+    p: &Process,
+    flow: Option<RowRef>,
+    lang: Language,
+) -> Option<Investigate> {
+    let t = |en, ru| lang.text(en, ru);
     let mut action = None;
-    let has_path = !p.path.is_empty();
     if ui
-        .add_enabled(has_path, egui::Button::new("Open file location"))
-        .on_disabled_hover_text("The image path is unknown")
+        .button(t(
+            "Inspect in Process details",
+            "Открыть сведения о процессе",
+        ))
+        .clicked()
+    {
+        action = Some(Investigate::Details(ident(p), flow));
+    }
+    if ui
+        .button(t(
+            "Show connections (Process flows)",
+            "Показать соединения процесса",
+        ))
+        .clicked()
+    {
+        action = Some(Investigate::Flows(ident(p)));
+    }
+    if ui
+        .add_enabled(
+            !p.path.is_empty(),
+            egui::Button::new(t(
+                "Find file holders (File lookup)",
+                "Найти, кто удерживает файл",
+            )),
+        )
+        .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
+        .clicked()
+    {
+        action = Some(Investigate::FindHolders(p.path.clone()));
+    }
+    if ui.button(t("Copy PID", "Копировать PID")).clicked() {
+        action = Some(Investigate::Copy(p.pid.to_string()));
+    }
+    if ui
+        .add_enabled(
+            !p.path.is_empty(),
+            egui::Button::new(t("Copy executable path", "Копировать путь к файлу")),
+        )
+        .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
+        .clicked()
+    {
+        action = Some(Investigate::Copy(p.path.clone()));
+    }
+    if action.is_some() {
+        ui.close();
+    }
+    action
+}
+
+/// Right-click menu of a process in the tree (System Informer style).
+fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>, lang: Language) -> Option<NodeAction> {
+    let t = |en, ru| lang.text(en, ru);
+    let mut action = investigation_menu(ui, p, None, lang).map(NodeAction::Investigate);
+    let has_path = !p.path.is_empty();
+    ui.separator();
+    if ui
+        .add_enabled(
+            has_path,
+            egui::Button::new(t("Open file location", "Открыть папку файла")),
+        )
+        .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
         .clicked()
     {
         action = Some(NodeAction::ShowInExplorer(p.path.clone()));
-    }
-    if ui
-        .add_enabled(has_path, egui::Button::new("Copy executable path"))
-        .on_disabled_hover_text("The image path is unknown")
-        .clicked()
-    {
-        action = Some(NodeAction::Copy(p.path.clone()));
-    }
-    if ui.button("Copy PID").clicked() {
-        action = Some(NodeAction::Copy(p.pid.to_string()));
     }
     ui.separator();
     let vt = ui
         .add_enabled(
             has_path,
-            egui::Button::new("Check Executable Hash on VirusTotal"),
+            egui::Button::new(t(
+                "Check Executable Hash on VirusTotal",
+                "Проверить хеш файла в VirusTotal",
+            )),
         )
-        .on_disabled_hover_text("The image path is unknown");
+        .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"));
     let vt = match p.sha256() {
-        Some(h) => vt.on_hover_text(format!(
-            "SHA-256 {}\nOpens its VirusTotal report in your browser. Nothing is uploaded.",
-            h
+        Some(h) => vt.on_hover_text(tr!(lang,
+            "SHA-256 {h}\nOpens its VirusTotal report in your browser. Nothing is uploaded.",
+            "SHA-256 {h}\nОткрывает отчёт VirusTotal в браузере. Файл не отправляется.",
         )),
-        None => vt.on_hover_text(
+        None => vt.on_hover_text(t(
             "Computes the file's SHA-256 and opens its VirusTotal report in your\n\
              browser. Only the hash is sent; the file is never uploaded.",
-        ),
+            "Вычисляет SHA-256 файла и открывает отчёт VirusTotal в браузере. Отправляется только хеш, а не файл.",
+        )),
     };
     if vt.clicked() {
         action = Some(NodeAction::VirusTotal(p.clone()));
@@ -1654,8 +2130,14 @@ fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>) -> Option<NodeAction> {
     ui.separator();
     let killable = p.is_alive() && p.pid > 4 && p.pid != std::process::id();
     if ui
-        .add_enabled(killable, egui::Button::new("Terminate process…"))
-        .on_disabled_hover_text("Exited, a kernel pseudo-process, or netattrib itself")
+        .add_enabled(
+            killable,
+            egui::Button::new(t("Terminate process…", "Завершить процесс…")),
+        )
+        .on_disabled_hover_text(t(
+            "Exited, a kernel pseudo-process, or netattrib itself",
+            "Процесс завершён, является псевдопроцессом ядра или самим netattrib",
+        ))
         .clicked()
     {
         action = Some(NodeAction::Terminate(KillTarget {
@@ -1670,7 +2152,13 @@ fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>) -> Option<NodeAction> {
 }
 
 /// A single-line search box with a clear button drawn inside its right end.
-fn search_box(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+fn search_box(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    lang: Language,
+) -> egui::Response {
     let button = ui.spacing().interact_size.y;
     let mut resp = ui.add(
         egui::TextEdit::singleline(text)
@@ -1692,7 +2180,7 @@ fn search_box(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> e
         // Registered after the text edit, so it wins clicks inside its rect.
         let clear = ui
             .interact(rect, resp.id.with("clear"), Sense::click())
-            .on_hover_text("Clear")
+            .on_hover_text(lang.text("Clear", "Очистить"))
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let color = if clear.hovered() {
             ui.visuals().strong_text_color()
@@ -1795,27 +2283,20 @@ fn signature_color(v: &egui::Visuals, sig: &Signature) -> Color32 {
     }
 }
 
-fn signature_warning(sig: &Signature) -> String {
+fn signature_warning(sig: &Signature, lang: Language) -> String {
     match sig {
-        Signature::Invalid { reason, .. } => format!(
-            "Invalid signature ({}), and this process talks to internet addresses",
-            reason
+        Signature::Invalid { reason, .. } => tr!(
+            lang,
+            "Invalid signature ({reason}), and this process talks to internet addresses",
+            "Недействительная подпись ({reason}); процесс обращается к адресам в Интернете",
         ),
-        _ => "Not signed, and this process talks to internet addresses".into(),
+        _ => lang
+            .text(
+                "Not signed, and this process talks to internet addresses",
+                "Нет подписи; процесс обращается к адресам в Интернете",
+            )
+            .into(),
     }
-}
-
-/// Badge after a tree entry: an unsigned or invalidly signed image with internet connections.
-fn signature_badge(ui: &mut egui::Ui, sig: &Signature) {
-    let text = match sig {
-        Signature::Invalid { .. } => "bad signature",
-        _ => "unsigned",
-    };
-    let color = signature_color(ui.visuals(), sig);
-    let tip = signature_warning(sig);
-    warning_icon(ui, color).on_hover_text(&tip);
-    ui.label(RichText::new(text).small().color(color))
-        .on_hover_text(tip);
 }
 
 /// Worth a reputation lookup: not loopback, private, link-local, CGNAT, multicast, or the
@@ -1862,7 +2343,7 @@ fn window_icon() -> egui::IconData {
 }
 
 /// What a cell of `col` shows for `c` (the sizes as formatted for display).
-fn cell_text(c: &Conn, col: Col, bytes_known: bool) -> String {
+fn cell_text(c: &Conn, col: Col, bytes_known: bool, lang: Language) -> String {
     match col {
         Col::Process => c.proc.name.clone(),
         Col::Pid => c.proc.pid.to_string(),
@@ -1870,7 +2351,7 @@ fn cell_text(c: &Conn, col: Col, bytes_known: bool) -> String {
         Col::Remote => c.remote.clone(),
         Col::Domain => match (&c.domain, &c.link) {
             (Some((d, _)), _) => d.to_string(),
-            (None, Some(link)) => link.label(),
+            (None, Some(link)) => link.label(lang),
             (None, None) => String::new(),
         },
         Col::Proto => c.key.proto_label().into(),
@@ -1904,6 +2385,7 @@ fn header_cell(
     centered: bool,
     sorted: Option<bool>,
     filtered: bool,
+    lang: Language,
 ) -> egui::Response {
     let s = ui.spacing().icon_width_inner;
     let cell = ui.max_rect();
@@ -1935,7 +2417,7 @@ fn header_cell(
     );
     // The cell's id is stable (egui_extras salts it with the column), and so is the popup's.
     let id = ui.scope_id().with(("autofilter", i));
-    autofilter::button(ui, button, id, filtered)
+    autofilter::button(ui, button, id, filtered, lang)
 }
 
 /// Wide enough for the tree and every column at its default width, within the work area.
@@ -2005,7 +2487,7 @@ fn shown_rows(
                 && scope.as_ref().is_none_or(|s| s[c.node])
                 && columns
                     .iter()
-                    .all(|&(col, f)| f.admits(&cell_text(c, col, counting.known(c))))
+                    .all(|&(col, f)| f.admits(&cell_text(c, col, counting.known(c), k.language)))
         })
         .map(|(i, _)| i)
         .collect()
@@ -2040,107 +2522,173 @@ fn compare(col: Col, a: &Conn, b: &Conn) -> Ordering {
 
 /// The capture status, laid out right to left: [dot] [text] [restart button].
 /// Returns true when "Restart as administrator" was clicked.
-fn capture_status(ui: &mut egui::Ui, info: &Info, settings_file: Option<&Path>) -> bool {
-    let (color, text) = match (info.etw, info.elevated) {
-        (true, true) => (
+fn capture_status(
+    ui: &mut egui::Ui,
+    info: &Info,
+    settings_file: Option<&Path>,
+    lang: Language,
+) -> (bool, f32) {
+    let t = |en, ru| lang.text(en, ru);
+    let (color, text) = if info.etw {
+        (
             good_color(ui.visuals()),
-            "ETW capture active · Administrator",
-        ),
-        (true, false) => (
-            good_color(ui.visuals()),
-            "ETW capture active · standard user",
-        ),
-        (false, true) => (ui.visuals().warn_fg_color, "Polling only · Administrator"),
-        (false, false) => (ui.visuals().warn_fg_color, "Polling only · not elevated"),
+            t("ETW capture active", "Сбор ETW активен"),
+        )
+    } else {
+        (
+            ui.visuals().warn_fg_color,
+            t("Polling only", "Только опрос"),
+        )
     };
     let mut details = if info.etw {
-        format!(
+        tr!(lang,
             "Event-driven ETW capture (Kernel-Network, Kernel-Process, DNS-Client):\n\
              short-lived connections, byte counters and the domains each process resolved.\n\
              IP Helper tables reconcile TCP states every {} ms.",
+            "События ETW (Kernel-Network, Kernel-Process, DNS-Client): короткие соединения, счётчики байтов и домены, разрешённые каждым процессом.\nТаблицы IP Helper уточняют состояния TCP каждые {} мс.",
             info.poll_ms
         )
     } else {
-        format!(
+        tr!(lang,
             "ETW unavailable: {}.\n\
              Polling IP Helper tables every {} ms: connections shorter than that may be\n\
              missed, and there are no byte counters or DNS-Client domain names.",
-            info.etw_reason, info.poll_ms
+            "ETW недоступен: {}.\nОпрос таблиц IP Helper каждые {} мс: короткие соединения могут быть пропущены, счётчики байтов и домены DNS-Client недоступны.",
+            info.etw_reason.label(lang), info.poll_ms
         )
     };
-    details.push_str(&format!(
+    details.push_str(&tr!(
+        lang,
         "\nSeDebugPrivilege: {}\nCapture filter: {}",
-        if info.debug_priv { "on" } else { "off" },
+        "\nSeDebugPrivilege: {}\nФильтр захвата: {}",
+        if info.debug_priv {
+            t("on", "вкл.")
+        } else {
+            t("off", "выкл.")
+        },
         info.filter
     ));
     if let Some(f) = settings_file {
-        details.push_str(&format!("\nSettings: {}", f.display()));
+        details.push_str(&tr!(lang, "\nSettings: {}", "\nНастройки: {}", f.display()));
     }
-    let restart = !info.elevated
-        && ui
-            .button("Restart as administrator")
-            .on_hover_text(
-                "Relaunch elevated (UAC prompt) to enable ETW capture: short-lived\n\
-                 connections, byte counters and DNS-Client domain names",
-            )
-            .clicked();
-    ui.label(RichText::new(text).strong().color(color))
-        .on_hover_text(details);
-    status_dot(ui, color);
-    restart
+    // Measure the status group itself, not the right-aligned parent's min_rect,
+    // which can include empty space up to the left edge.
+    let group = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let restart = !info.elevated
+            && ui
+                .button(t("Restart as administrator", "Перезапустить от имени администратора"))
+                .on_hover_text(t(
+                    "Relaunch elevated (UAC prompt) to enable ETW capture: short-lived\n\
+                     connections, byte counters and DNS-Client domain names",
+                    "Перезапустить с повышенными правами (запрос UAC), чтобы включить ETW: короткие соединения, счётчики байтов и домены DNS-Client",
+                ))
+                .clicked();
+        if info.elevated {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t("Administrator", "Администратор"))
+                        .color(ui.visuals().warn_fg_color),
+                )
+                .extend(),
+            );
+            ui.separator();
+        }
+        ui.add(egui::Label::new(RichText::new(text).strong().color(color)).extend())
+            .on_hover_text(details);
+        status_dot(ui, color);
+        restart
+    });
+    (group.inner, group.response.rect.width())
 }
 
-fn process_tooltip(ui: &mut egui::Ui, node: &Node) {
+fn process_tooltip(ui: &mut egui::Ui, node: &Node, lang: Language) {
+    let t = |en, ru| lang.text(en, ru);
     let p = &node.proc;
     ui.strong(&p.name);
     if !p.path.is_empty() {
-        ui.label(&p.path);
+        ui.monospace(&p.path);
     }
-    ui.label(format!("PID {} · parent PID {}", p.pid, p.ppid));
+    ui.monospace(tr!(
+        lang,
+        "PID {} · parent PID {}",
+        "PID {} · родительский PID {}",
+        p.pid,
+        p.ppid
+    ));
+    let account = node.account.label(lang);
     match user_display(p) {
-        Some(user) => ui.label(format!("User: {} ({})", user, node.account.label())),
-        None => ui.label(format!("User: {}", node.account.label())),
+        Some(user) => ui.label(tr!(
+            lang,
+            "User: {user} ({account})",
+            "Пользователь: {user} ({account})"
+        )),
+        None => ui.label(tr!(lang, "User: {account}", "Пользователь: {account}")),
     };
     if let Some(s) = &node.services {
-        ui.label(format!("Services: {}", s));
+        let s = s.join(", ");
+        ui.label(tr!(lang, "Services: {s}", "Службы: {s}"));
     }
     if !p.path.is_empty() {
-        signature_line(ui, p);
+        signature_line(ui, p, lang);
     }
     if p.create_time > 0 {
-        ui.label(format!("Started: {}", iso8601(p.create_time)));
+        ui.label(tr!(
+            lang,
+            "Started: {}",
+            "Запущен: {}",
+            iso8601(p.create_time)
+        ));
     }
     if !p.is_alive() {
-        ui.weak("Exited");
+        ui.colored_label(
+            lifecycle_color(ui.visuals(), false),
+            t("Exited", "Завершён"),
+        );
     }
 }
 
-fn signature_line(ui: &mut egui::Ui, p: &Process) {
+fn signature_line(ui: &mut egui::Ui, p: &Process, lang: Language) {
+    let t = |en, ru| lang.text(en, ru);
     match p.signature.get() {
         None => {
-            ui.weak("Signature: checking…");
+            ui.weak(t("Signature: checking…", "Проверка подписи…"));
         }
         Some(None) => {
-            ui.weak("Signature: the file cannot be read");
+            ui.weak(t(
+                "Signature: the file cannot be read",
+                "Подпись: не удалось прочитать файл",
+            ));
         }
         Some(Some(Signature::Signed { signer, via })) => {
-            ui.label(format!(
-                "Signed by {}{}",
-                signer,
+            ui.label(tr!(
+                lang,
+                "Signed by {signer}{}",
+                "Подписано: {signer}{}",
                 match via {
                     Via::File => "",
-                    Via::Catalog => " (catalog)",
-                    Via::Package => " (app package)",
+                    Via::Catalog => t(" (catalog)", " (каталог)"),
+                    Via::Package => t(" (app package)", " (пакет приложения)"),
                 }
             ));
         }
         Some(Some(sig @ Signature::Unsigned)) => {
-            ui.colored_label(signature_color(ui.visuals(), sig), "Not signed");
+            ui.colored_label(
+                signature_color(ui.visuals(), sig),
+                t("Not signed", "Нет подписи"),
+            );
         }
         Some(Some(sig @ Signature::Invalid { reason, signer })) => {
             let text = match signer {
-                Some(s) => format!("Invalid signature: {} (signer: {})", reason, s),
-                None => format!("Invalid signature: {}", reason),
+                Some(s) => tr!(
+                    lang,
+                    "Invalid signature: {reason} (signer: {s})",
+                    "Недействительная подпись: {reason} (подписант: {s})"
+                ),
+                None => tr!(
+                    lang,
+                    "Invalid signature: {reason}",
+                    "Недействительная подпись: {reason}"
+                ),
             };
             ui.colored_label(signature_color(ui.visuals(), sig), text);
         }
@@ -2149,18 +2697,57 @@ fn signature_line(ui: &mut egui::Ui, p: &Process) {
 
 fn good_color(v: &egui::Visuals) -> Color32 {
     if v.dark_mode {
-        Color32::from_rgb(110, 205, 120)
+        Color32::from_rgb(142, 205, 161)
     } else {
         Color32::from_rgb(20, 130, 50)
     }
 }
 
-/// State of loopback rows (local proxy / service traffic).
-fn local_color(v: &egui::Visuals) -> Color32 {
+fn accent_color(v: &egui::Visuals) -> Color32 {
     if v.dark_mode {
-        Color32::from_rgb(110, 175, 255)
+        Color32::from_rgb(143, 191, 208)
     } else {
-        Color32::from_rgb(0, 95, 190)
+        Color32::from_rgb(30, 101, 125)
+    }
+}
+
+fn caution_color(v: &egui::Visuals) -> Color32 {
+    if v.dark_mode {
+        Color32::from_rgb(225, 185, 112)
+    } else {
+        Color32::from_rgb(133, 87, 17)
+    }
+}
+
+fn lifecycle_color(v: &egui::Visuals, alive: bool) -> Color32 {
+    if alive {
+        good_color(v)
+    } else if v.dark_mode {
+        Color32::from_rgb(225, 151, 145)
+    } else {
+        Color32::from_rgb(158, 66, 60)
+    }
+}
+
+fn exited_process_color(v: &egui::Visuals) -> Color32 {
+    if v.dark_mode {
+        Color32::from_rgb(176, 183, 192)
+    } else {
+        Color32::from_rgb(86, 97, 110)
+    }
+}
+
+fn flow_color(v: &egui::Visuals, flow: &Conn) -> Option<Color32> {
+    if flow.closed.is_some() {
+        Some(lifecycle_color(v, false))
+    } else if matches!(flow.tcp_state, "LISTEN" | "BOUND") {
+        Some(caution_color(v))
+    } else if flow.tcp_state == "ESTABLISHED" || flow.key.proto == Proto::Udp {
+        Some(good_color(v))
+    } else if flow.link.is_some() {
+        Some(accent_color(v))
+    } else {
+        None
     }
 }
 
@@ -2389,6 +2976,132 @@ mod tests {
     }
 
     #[test]
+    fn indented_process_row_keeps_pid_on_one_scrollable_line() {
+        let (snap, procs) = fixture();
+        let index = snap.index[&ident(&procs[6])];
+        let node = &snap.procs[index];
+        let _ = node.proc.signature.set(Some(Signature::Unsigned));
+        let shared = Shared::default();
+        let info = Info {
+            etw: false,
+            tcp_bytes: false,
+            hash_images: false,
+            elevated: false,
+            debug_priv: false,
+            etw_reason: EtwUnavailable::Disabled,
+            poll_ms: 250,
+            filter: "all".into(),
+        };
+        let mut app = App::new(shared, Arc::new(Control::new(false)), info, None, None);
+        app.active = vec![1; snap.procs.len()];
+        app.external = vec![1; snap.procs.len()];
+        let mut output = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(TREE_MIN_WIDTH, 420.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let width = ui.available_width();
+                let row_height = ui.spacing().interact_size.y;
+                let area = egui::ScrollArea::both().show_rows(ui, row_height, 1, |ui, _| {
+                    app.tree_line(ui, node, index, 12);
+                });
+                assert!(
+                    area.content_size.x > width,
+                    "row should scroll horizontally"
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "WINWORD.EXE  40" && text.galley.rows.len() == 1
+        )));
+    }
+
+    #[test]
+    fn elevated_capture_status_stays_on_one_line_in_both_languages() {
+        let info = Info {
+            etw: true,
+            tcp_bytes: true,
+            hash_images: false,
+            elevated: true,
+            debug_priv: true,
+            etw_reason: EtwUnavailable::None,
+            poll_ms: 5000,
+            filter: "all".into(),
+        };
+        for (lang, label) in [
+            (Language::English, "Administrator"),
+            (Language::Russian, "Администратор"),
+        ] {
+            let mut output = egui::Context::default().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760.0, 420.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, width) = capture_status(ui, &info, None, lang);
+                    assert!(width > 100.0 && width < 350.0, "status width: {width}");
+                },
+            );
+            output.textures_delta.clear();
+            let elevation = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == label {
+                            assert!(shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+                            return Some(text);
+                        }
+                    }
+                    None
+                })
+                .expect("elevation label rendered");
+            assert_eq!(elevation.galley.rows.len(), 1);
+        }
+    }
+
+    #[test]
+    fn observed_launch_chain_runs_from_root_to_target() {
+        let (snap, procs) = fixture();
+        let target = snap.index[&ident(&procs[5])];
+        let chain = inspect::launch_chain(&snap, target);
+        assert_eq!(
+            chain
+                .iter()
+                .map(|&i| snap.procs[i].proc.name.as_str())
+                .collect::<Vec<_>>(),
+            ["explorer.exe", "pwsh.exe", "curl.exe"]
+        );
+    }
+
+    #[test]
+    fn russian_loopback_description_is_searchable() {
+        let (snap, _) = fixture();
+        let mut filters = ColumnFilters::default();
+        filters[column_index(Col::Domain)].text = "через xray.exe".into();
+        assert_eq!(
+            filtered(
+                &snap,
+                RowsKey {
+                    language: Language::Russian,
+                    ..view()
+                },
+                &filters
+            ),
+            ["WINWORD.EXE 127.0.0.1:10808"]
+        );
+    }
+
+    #[test]
     fn file_holders_only_link_to_the_exact_live_process_instance() {
         let (snap, procs) = fixture();
         let proc = &procs[0];
@@ -2413,6 +3126,7 @@ mod tests {
     fn view() -> RowsKey {
         RowsKey {
             seq: 1,
+            language: Language::English,
             hide_noise: true,
             scope: Scope::All,
             selected: None,
@@ -2512,7 +3226,7 @@ mod tests {
             .unwrap();
         assert_eq!(word_proxy.state, STATE_PROXY);
         assert_eq!(
-            word_proxy.link.as_ref().unwrap().label(),
+            word_proxy.link.as_ref().unwrap().label(Language::English),
             "via xray.exe (50)"
         );
     }
@@ -2574,7 +3288,7 @@ mod tests {
             let rows = shown_rows(&snap, &k, &filters, COUNTED, Some(i));
             autofilter::tally(
                 rows.into_iter()
-                    .map(|r| cell_text(&snap.conns[r], COLUMNS[i].0, true)),
+                    .map(|r| cell_text(&snap.conns[r], COLUMNS[i].0, true, k.language)),
                 false,
             )
         };
@@ -2802,13 +3516,13 @@ mod tests {
         let (snap, _) = fixture();
         let row = |remote: &str| snap.conns.iter().find(|c| c.remote == remote).unwrap();
         let word = row("52.109.8.21:443");
-        let text = |c: &Conn, col| cell_text(c, col, true);
+        let text = |c: &Conn, col| cell_text(c, col, true, Language::English);
         assert_eq!(text(word, Col::Process), "WINWORD.EXE");
         assert_eq!(text(word, Col::Pid), "40");
         assert_eq!(text(word, Col::Local), "10.0.0.2:50001");
         assert_eq!(text(word, Col::Proto), "TCP4");
         assert_eq!(text(word, Col::Sent), "500 B");
-        assert_eq!(cell_text(word, Col::Sent, false), "—");
+        assert_eq!(cell_text(word, Col::Sent, false, Language::English), "—");
         // Loopback rows show the peer process; resolved rows the domain.
         assert_eq!(
             text(row("127.0.0.1:10808"), Col::Domain),

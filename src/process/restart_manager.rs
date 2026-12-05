@@ -20,7 +20,7 @@ pub struct Holder {
     pub name: String,
 }
 
-pub fn file_path(input: &str) -> Result<&str, &'static str> {
+pub fn file_path(input: &str) -> Option<&str> {
     let path = input.trim();
     let path = path
         .strip_prefix('"')
@@ -34,9 +34,9 @@ pub fn file_path(input: &str) -> Result<&str, &'static str> {
                 Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
     );
     if path.contains(['\0', '"']) || !parsed.is_absolute() || !file_prefix {
-        return Err("Enter a full Windows file path.");
+        return None;
     }
-    Ok(path)
+    Some(path)
 }
 
 struct Session(u32);
@@ -47,43 +47,61 @@ impl Drop for Session {
     }
 }
 
-fn lookup_error(operation: &str, error: io::Error) -> String {
+#[derive(Debug)]
+pub enum LookupError {
+    InvalidPath,
+    NotAFile,
+    NotFound,
+    AccessDenied,
+    Os(Operation, io::Error),
+    ListChanged,
+}
+
+#[derive(Debug)]
+pub enum Operation {
+    CheckPath,
+    StartSession,
+    RegisterFile,
+    ListHolders,
+}
+
+fn lookup_error(operation: Operation, error: io::Error) -> LookupError {
     match error.kind() {
-        io::ErrorKind::PermissionDenied => format!("Access denied ({operation})."),
-        io::ErrorKind::NotFound => "File not found.".into(),
-        _ => format!("{operation}: {error}"),
+        io::ErrorKind::PermissionDenied => LookupError::AccessDenied,
+        io::ErrorKind::NotFound => LookupError::NotFound,
+        _ => LookupError::Os(operation, error),
     }
 }
 
-fn check(operation: &str, status: u32) -> Result<(), String> {
+fn check(operation: Operation, status: u32) -> Result<(), LookupError> {
     match status {
         ERROR_SUCCESS => Ok(()),
-        ERROR_ACCESS_DENIED => Err(format!("Access denied ({operation}).")),
-        _ => Err(format!(
-            "{operation}: {}",
-            io::Error::from_raw_os_error(status as i32)
+        ERROR_ACCESS_DENIED => Err(LookupError::AccessDenied),
+        _ => Err(LookupError::Os(
+            operation,
+            io::Error::from_raw_os_error(status as i32),
         )),
     }
 }
 
-pub fn holders(path: &str) -> Result<Vec<Holder>, String> {
-    let path = file_path(path)?;
+pub fn holders(path: &str) -> Result<Vec<Holder>, LookupError> {
+    let path = file_path(path).ok_or(LookupError::InvalidPath)?;
     match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => return Err("The path is not a file.".into()),
+        Ok(meta) if !meta.is_file() => return Err(LookupError::NotAFile),
         // An exclusive open must not prevent us from asking Restart Manager who holds it.
         Err(e) if e.raw_os_error() != Some(ERROR_SHARING_VIOLATION as i32) => {
-            return Err(lookup_error("Checking file path", e));
+            return Err(lookup_error(Operation::CheckPath, e));
         }
         _ => {}
     }
     let mut handle = 0;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
-    check("Starting Restart Manager", unsafe {
+    check(Operation::StartSession, unsafe {
         RmStartSession(&mut handle, 0, key.as_mut_ptr())
     })?;
     let session = Session(handle);
     let path = wide(path);
-    check("Registering file", unsafe {
+    check(Operation::RegisterFile, unsafe {
         RmRegisterResources(session.0, 1, &path.as_ptr(), 0, null(), 0, null())
     })?;
 
@@ -111,7 +129,7 @@ pub fn holders(path: &str) -> Result<Vec<Holder>, String> {
             }
             continue;
         }
-        check("Listing Restart Manager holders", status)?;
+        check(Operation::ListHolders, status)?;
         entries.truncate(count as usize);
         let mut holders: Vec<_> = entries
             .into_iter()
@@ -130,7 +148,7 @@ pub fn holders(path: &str) -> Result<Vec<Holder>, String> {
         holders.sort_by_key(|h| (h.pid, h.create_time));
         return Ok(holders);
     }
-    Err("Restart Manager's holder list kept changing. Try again.".into())
+    Err(LookupError::ListChanged)
 }
 
 #[cfg(test)]
@@ -141,25 +159,25 @@ mod tests {
     fn accepts_copied_absolute_file_paths_without_changing_their_spelling() {
         assert_eq!(
             file_path(r#"  "C:\Program Files\app.exe" "#),
-            Ok(r"C:\Program Files\app.exe")
+            Some(r"C:\Program Files\app.exe")
         );
-        assert_eq!(file_path(r"\\server\share\a"), Ok(r"\\server\share\a"));
-        assert_eq!(file_path(r"\\?\C:\a"), Ok(r"\\?\C:\a"));
+        assert_eq!(file_path(r"\\server\share\a"), Some(r"\\server\share\a"));
+        assert_eq!(file_path(r"\\?\C:\a"), Some(r"\\?\C:\a"));
         for path in ["", "a.txt", r"C:a.txt", r"\a.txt", r"\\.\NUL", "C:\\a\0b"] {
-            assert!(file_path(path).is_err(), "{path:?}");
+            assert!(file_path(path).is_none(), "{path:?}");
         }
     }
 
     #[test]
     fn distinguishes_access_denial_from_other_lookup_failures() {
-        assert_eq!(
-            check("Registering file", ERROR_ACCESS_DENIED),
-            Err("Access denied (Registering file).".into())
-        );
-        assert_eq!(
-            lookup_error("Checking file path", io::ErrorKind::NotFound.into()),
-            "File not found."
-        );
+        assert!(matches!(
+            check(Operation::RegisterFile, ERROR_ACCESS_DENIED),
+            Err(LookupError::AccessDenied)
+        ));
+        assert!(matches!(
+            lookup_error(Operation::CheckPath, io::ErrorKind::NotFound.into()),
+            LookupError::NotFound
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
 
+use super::locale::{tr, Language};
 /// Which of a column's values pass. The table is live, so the choice also decides what happens
 /// to values that appear later: after *unticking* a few (`Except`), new values show up as usual;
 /// after ticking only some (`Only`), nothing else does. `(Select All)` returns to `All`.
@@ -97,9 +98,9 @@ pub fn tally(cells: impl Iterator<Item = String>, numeric: bool) -> Vec<(String,
     values
 }
 
-fn value_label(v: &str) -> &str {
+fn value_label(v: &str, lang: Language) -> &str {
     if v.is_empty() {
-        "(Blanks)"
+        lang.text("(Blanks)", "(Пустые)")
     } else {
         v
     }
@@ -107,22 +108,27 @@ fn value_label(v: &str) -> &str {
 
 /// The highlight of a filtered column's button.
 pub fn accent(v: &egui::Visuals) -> Color32 {
-    if v.dark_mode {
-        Color32::from_rgb(80, 200, 255)
-    } else {
-        Color32::from_rgb(0, 115, 210)
-    }
+    super::accent_color(v)
 }
 
 /// The filter button: a funnel, neutral gray, or in the accent color while the column is
 /// filtered. Painted, like the sort arrows: the default fonts have no funnel glyph.
-pub fn button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, active: bool) -> egui::Response {
+pub fn button(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    active: bool,
+    lang: Language,
+) -> egui::Response {
     let resp = ui
         .interact(rect, id, Sense::click())
         .on_hover_text(if active {
-            "Filtered: click to change or clear"
+            lang.text(
+                "Filtered: click to change or clear",
+                "Фильтр включён: нажмите, чтобы изменить или сбросить",
+            )
         } else {
-            "Filter this column"
+            lang.text("Filter this column", "Фильтровать этот столбец")
         });
     let v = ui.visuals();
     let color = if active {
@@ -172,12 +178,13 @@ pub fn popup(
     filter: &mut ColumnFilter,
     values: Option<&[(String, usize)]>,
     just_opened: bool,
+    lang: Language,
 ) -> bool {
     let mut changed = false;
-    ui.label(RichText::new(format!("Filter: {}", title)).strong());
+    ui.label(RichText::new(tr!(lang, "Filter: {title}", "Фильтр: {title}")).strong());
     let search = ui.add(
         egui::TextEdit::singleline(&mut filter.text)
-            .hint_text("Contains…")
+            .hint_text(lang.text("Contains…", "Содержит…"))
             .desired_width(f32::INFINITY),
     );
     if just_opened {
@@ -197,7 +204,10 @@ pub fn popup(
         let mut ticked = all;
         // Indeterminate while some values are ticked; a click then selects all, as in Excel.
         if ui
-            .add(egui::Checkbox::new(&mut ticked, "(Select All)").indeterminate(!all && !none))
+            .add(
+                egui::Checkbox::new(&mut ticked, lang.text("(Select All)", "(Выбрать все)"))
+                    .indeterminate(!all && !none),
+            )
             .changed()
         {
             filter.pick = if ticked {
@@ -225,7 +235,7 @@ pub fn popup(
                             ui.allocate_ui_with_layout(
                                 rest,
                                 Layout::left_to_right(Align::Center),
-                                |ui| ui.checkbox(&mut on, value_label(value)),
+                                |ui| ui.checkbox(&mut on, value_label(value, lang)),
                             )
                             .inner
                         })
@@ -237,8 +247,10 @@ pub fn popup(
                 }
             });
         if listed.len() < values.len() {
-            ui.weak(format!(
+            ui.weak(tr!(
+                lang,
                 "{} of {} values match the search",
+                "Найдено значений: {} из {}",
                 listed.len(),
                 values.len()
             ));
@@ -247,7 +259,10 @@ pub fn popup(
 
     ui.separator();
     if ui
-        .add_enabled(filter.is_active(), egui::Button::new("Clear Filter"))
+        .add_enabled(
+            filter.is_active(),
+            egui::Button::new(lang.text("Clear Filter", "Сбросить фильтр")),
+        )
         .clicked()
     {
         *filter = ColumnFilter::default();
@@ -318,6 +333,6 @@ mod tests {
             tally(pids.into_iter(), true),
             [("9".to_string(), 1), ("10".to_string(), 2)]
         );
-        assert_eq!(value_label(""), "(Blanks)");
+        assert_eq!(value_label("", Language::English), "(Blanks)");
     }
 }

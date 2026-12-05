@@ -398,18 +398,26 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   elevation; hover it for the reason ETW is off and for where settings are stored. When not elevated, *Restart as administrator* relaunches through
   UAC with the same arguments. If the window is too narrow for one row, the status moves to a
   row of its own.
-* **Port lookup** lists observed TCP listeners and UDP binds in either capture mode without
-  `--listening`. Enter a port to narrow the list and see local and remote connection matches
-  in a separate section. Shared binds show each observed owner; unresolved owners are not
-  selectable. This view does not change the connection table's export format.
-* **File lookup** accepts a full Windows file path. Select *Find holders* to query Windows
-  Restart Manager once, without interrupting capture. The result is a point-in-time list,
-  not file history or an inventory of all open handles. Holders matched to a live process
-  instance link to *Process details* and *Process flows*; unmatched holders still show their PID.
-* **Process details** open when you select a process, connection, or bind owner. The pane
-  separates the observed parent chain from Windows service evidence and shows the observation
-  source and attribution for a selected connection. *Process flows* returns to the connection
-  table scoped to that process instance; the table's other filters still apply.
+* **Settings → Language** switches the interface between English and Russian. The choice is
+  saved with the other window settings; technical table headers and CSV/JSON schemas stay in English.
+* **Port lookup** lists observed TCP listeners and UDP binds in a sortable table in either
+  capture mode, without `--listening`. Enter part of a port number (for example `1` matches
+  `135` and `1080`) to include matching local and remote connection endpoints. Click a row to
+  inspect its owner, or right-click for more actions. Shared binds show each observed owner.
+* **File lookup** accepts a full Windows file path or a file selected with *Browse…*. Windows
+  Restart Manager reports current holders without interrupting capture, not file history or
+  every open handle. Results are labeled with the submitted path. Matched live process
+  instances link to *Process details* and *Process flows*; unmatched holders still show their PID.
+* **Process details** has three tabs. *Overview* shows the command line, working directory,
+  start time, account, image signature and publisher, and SHA-256 when collected. It also
+  shows the observed launch chain, connection attribution, and service names, descriptions,
+  and registry paths without inferring which service launched a shared host.
+  *Resources* samples live memory, CPU, I/O, handles, and threads every two seconds while open.
+  *Environment* reads one snapshot when opened and lets you filter and copy individual entries.
+  Environment values may contain secrets. Deep inspection runs only for the selected instance;
+  that selection can still show cached values after exit. Protected processes may deny
+  individual queries. Working directory and environment require native x64 PEB access.
+  *Process flows* scopes the connection table to that instance; other filters still apply.
 * **Process tree** (left, at least 220 px wide). *All / User / System* scopes the tree **and**
   the table by the account a process runs as. *User* means the current user's SID; *System*
   covers SYSTEM, LOCAL/NETWORK SERVICE and the per-service, DWM and font-driver accounts. When
@@ -422,9 +430,11 @@ Process Explorer's tree, and runs on the same capture engine as the console mode
   tree is parent → child by PPID, ordered by creation time; a parent must predate its child,
   so a recycled PPID never adopts unrelated processes. Processes with active connections are
   green with a count, and collapsed nodes show `+N` for connections below them. *Only with
-  connections* prunes everything else, and `+`/`−` expand or collapse all. Right-click a
-  process for *Open file location* (Explorer with the file selected), *Copy executable path*,
-  *Copy PID*, *Check Executable Hash on VirusTotal* and *Terminate process…*. The VirusTotal
+  connections* prunes everything else, and `+`/`−` expand or collapse all. Exited processes
+  remain readable and carry an *Exited* label. Right-click a process in the tree, connection
+  table, or port table to show details or flows, look up holders of its executable, or copy its
+  PID or path. The tree menu also offers *Open file location*, *Check Executable Hash on
+  VirusTotal*, and *Terminate process…*. The VirusTotal
   item hashes the image (SHA-256, in the background, unless `--hash` already did) and opens
   its report in the browser. Only the hash leaves the machine, as part of the URL; the file is
   never uploaded. Terminating asks for confirmation, refuses a PID that now belongs to a

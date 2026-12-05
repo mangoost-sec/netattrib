@@ -1,4 +1,4 @@
-//! Win32 pieces the GUI needs beyond eframe: console detach, the Save dialog, UAC relaunch,
+//! Win32 pieces the GUI needs beyond eframe: console detach, file dialogs, UAC relaunch,
 //! Explorer / browser hand-off, process termination, closing a TCP connection and a
 //! last-resort error box.
 
@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -35,6 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::process::query;
 use crate::util::{from_wide, wide, FileTime};
 use crate::win::{last_error, Handle};
+
+use super::locale::{tr, Language};
 
 /// Size of a maximized window on the primary monitor. Called before eframe makes the process
 /// DPI aware, so the values are in 96-DPI units: the same points egui sizes windows in.
@@ -110,25 +112,36 @@ fn delete_tcb_row(local: SocketAddrV4, remote: SocketAddrV4) -> MIB_TCPROW_LH {
 
 /// Closes the IPv4 TCP connection `local -> remote`, as System Informer's "Close" does: the
 /// stack drops it and resets the peer. Windows offers this for IPv4 only, to administrators.
-pub fn close_tcp(local: SocketAddrV4, remote: SocketAddrV4) -> Result<(), String> {
+pub fn close_tcp(local: SocketAddrV4, remote: SocketAddrV4, lang: Language) -> Result<(), String> {
+    let denied = lang.text(
+        "access denied (run as administrator)",
+        "доступ запрещён (запустите от имени администратора)",
+    );
     // Unelevated, Windows 11 answers ERROR_MR_MID_NOT_FOUND ("no such connection") rather than
     // ERROR_ACCESS_DENIED, which would misreport a live connection as closed.
     if !crate::win::is_elevated() {
-        return Err("access denied (run as administrator)".into());
+        return Err(denied.into());
     }
     let row = delete_tcb_row(local, remote);
     match unsafe { SetTcpEntry(&row) } {
         0 => Ok(()),
-        ERROR_ACCESS_DENIED => Err("access denied (run as administrator)".into()),
+        ERROR_ACCESS_DENIED => Err(denied.into()),
         // A connection that no longer exists comes back as ERROR_MR_MID_NOT_FOUND.
-        ERROR_MR_MID_NOT_FOUND | ERROR_NOT_FOUND => Err("the connection is already closed".into()),
-        e => Err(format!("SetTcpEntry failed (error {})", e)),
+        ERROR_MR_MID_NOT_FOUND | ERROR_NOT_FOUND => Err(lang
+            .text("the connection is already closed", "соединение уже закрыто")
+            .into()),
+        e => Err(tr!(
+            lang,
+            "SetTcpEntry failed (error {e})",
+            "сбой SetTcpEntry (ошибка {e})"
+        )),
     }
 }
 
 /// Terminates the process instance `(pid, create_time)`. Refuses a PID that now belongs to a
 /// different process, and critical system processes (killing one crashes Windows).
-pub fn terminate_process(pid: u32, create_time: FileTime) -> Result<(), String> {
+pub fn terminate_process(pid: u32, create_time: FileTime, lang: Language) -> Result<(), String> {
+    let t = |en, ru| lang.text(en, ru);
     let h = Handle::new(unsafe {
         OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -137,19 +150,42 @@ pub fn terminate_process(pid: u32, create_time: FileTime) -> Result<(), String> 
         )
     })
     .ok_or_else(|| match last_error() {
-        ERROR_ACCESS_DENIED => "access denied (protected process, or run as administrator)".into(),
-        ERROR_INVALID_PARAMETER => "the process has already exited".into(),
-        e => format!("cannot open the process (error {})", e),
+        ERROR_ACCESS_DENIED => t(
+            "access denied (protected process, or run as administrator)",
+            "доступ запрещён (защищённый процесс или требуются права администратора)",
+        )
+        .into(),
+        ERROR_INVALID_PARAMETER => {
+            t("the process has already exited", "процесс уже завершился").into()
+        }
+        e => tr!(
+            lang,
+            "cannot open the process (error {e})",
+            "не удалось открыть процесс (ошибка {e})"
+        ),
     })?;
     if create_time != 0 && query::create_time_of(&h) != Some(create_time) {
-        return Err("the process has already exited (its PID now belongs to another one)".into());
+        return Err(t(
+            "the process has already exited (its PID now belongs to another one)",
+            "процесс уже завершился (PID принадлежит другому процессу)",
+        )
+        .into());
     }
     let mut critical = 0;
     if unsafe { IsProcessCritical(h.0, &mut critical) } != 0 && critical != 0 {
-        return Err("it is a critical system process; terminating it would crash Windows".into());
+        return Err(t(
+            "it is a critical system process; terminating it would crash Windows",
+            "это критический системный процесс; его завершение приведёт к сбою Windows",
+        )
+        .into());
     }
     if unsafe { TerminateProcess(h.0, 1) } == 0 {
-        return Err(format!("TerminateProcess failed (error {})", last_error()));
+        return Err(tr!(
+            lang,
+            "TerminateProcess failed (error {})",
+            "сбой TerminateProcess (ошибка {})",
+            last_error()
+        ));
     }
     Ok(())
 }
@@ -178,8 +214,9 @@ pub fn error_box(msg: &str) {
 }
 
 /// Modal "Save as" dialog owned by the active window. Returns `None` when cancelled.
-pub fn save_dialog(default_name: &str) -> Option<PathBuf> {
+pub fn save_dialog(default_name: &str, title: &str) -> Option<PathBuf> {
     let filter = wide("CSV (*.csv)\0*.csv\0JSON (*.json)\0*.json\0");
+    let title = wide(title);
     let mut file = vec![0u16; 32_768];
     for (dst, src) in file.iter_mut().zip(default_name.encode_utf16()) {
         *dst = src;
@@ -191,7 +228,7 @@ pub fn save_dialog(default_name: &str) -> Option<PathBuf> {
     ofn.nFilterIndex = 1;
     ofn.lpstrFile = file.as_mut_ptr();
     ofn.nMaxFile = file.len() as u32;
-    ofn.lpstrTitle = w!("Export connections");
+    ofn.lpstrTitle = title.as_ptr();
     // Appended when no extension is typed; the dialog substitutes the selected filter's.
     ofn.lpstrDefExt = w!("csv");
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -199,6 +236,32 @@ pub fn save_dialog(default_name: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(from_wide(&file)))
+}
+
+/// Modal, single-file picker. Keep shortcuts as files rather than resolving their targets.
+pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<String>, u32> {
+    let title = wide(title);
+    let filter = wide(&format!("{all_files} (*.*)\0*.*\0"));
+    let mut file = vec![0u16; 32_768];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: unsafe { GetActiveWindow() },
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_NODEREFERENCELINKS,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        Ok(Some(from_wide(&file)))
+    } else {
+        match unsafe { CommDlgExtendedError() } {
+            0 => Ok(None),
+            error => Err(error),
+        }
+    }
 }
 
 /// Starts this executable again through the UAC "runas" verb with the same arguments and
@@ -353,7 +416,8 @@ mod tests {
         else {
             unreachable!("bound to 127.0.0.1")
         };
-        let result = super::close_tcp(local, remote);
+        let lang = super::Language::English;
+        let result = super::close_tcp(local, remote, lang);
         if crate::win::is_elevated() {
             result.expect("close as administrator");
             client
@@ -361,7 +425,7 @@ mod tests {
                 .unwrap();
             let mut buf = [0u8; 1];
             assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)), "reset");
-            assert!(super::close_tcp(local, remote)
+            assert!(super::close_tcp(local, remote, lang)
                 .unwrap_err()
                 .contains("already closed"));
         } else {
@@ -383,12 +447,13 @@ mod tests {
             .and_then(|h| query::create_time_of(&h))
             .expect("creation time");
         // The PID now belonging to a different instance (wrong creation time) is refused.
-        assert!(super::terminate_process(pid, created + 1).is_err());
+        let lang = super::Language::English;
+        assert!(super::terminate_process(pid, created + 1, lang).is_err());
         assert!(child.try_wait().unwrap().is_none(), "still running");
-        super::terminate_process(pid, created).expect("terminate");
+        super::terminate_process(pid, created, lang).expect("terminate");
         assert_eq!(child.wait().unwrap().code(), Some(1));
         // It is gone now.
-        assert!(super::terminate_process(pid, created).is_err());
+        assert!(super::terminate_process(pid, created, lang).is_err());
     }
 
     #[test]

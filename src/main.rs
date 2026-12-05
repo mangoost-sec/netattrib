@@ -278,9 +278,10 @@ fn run(cli: Cli) -> Result<(), String> {
 
     // ETW first, snapshot second: any process born in between shows up in both and is
     // de-duplicated by (pid, create_time) - there is no blind window.
-    let mut etw_reason = String::new();
+    use gui::EtwUnavailable;
+    let mut etw_reason = EtwUnavailable::default();
     let session = if cli.no_etw {
-        etw_reason = "disabled by --no-etw".into();
+        etw_reason = EtwUnavailable::Disabled;
         None
     } else {
         let snap_for_cleanup = process::query::snapshot().unwrap_or_default();
@@ -301,17 +302,16 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(s) => match etw::enable_providers(&s, !cli.no_bytes) {
                 Ok(()) => Some(Arc::new(s)),
                 Err((prov, e)) => {
-                    etw_reason = format!("enabling {} failed (error {})", prov, e);
+                    etw_reason = EtwUnavailable::Provider(prov, e);
                     None
                 }
             },
             Err(5) => {
-                etw_reason =
-                    "access denied - run elevated (or join 'Performance Log Users') for ETW".into();
+                etw_reason = EtwUnavailable::AccessDenied;
                 None
             }
             Err(e) => {
-                etw_reason = format!("StartTrace failed (error {})", e);
+                etw_reason = EtwUnavailable::StartTrace(e);
                 None
             }
         }
@@ -456,9 +456,10 @@ fn run(cli: Cli) -> Result<(), String> {
         let info = gui::Info {
             etw: etw_on,
             tcp_bytes: etw_on && !cli.no_bytes,
+            hash_images: cli.hash,
             elevated,
             debug_priv,
-            etw_reason: etw_reason.clone(),
+            etw_reason,
             poll_ms,
             filter: filter_desc.clone(),
         };

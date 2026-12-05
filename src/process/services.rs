@@ -16,7 +16,12 @@ use crate::util::{from_wide_ptr, now, FileTime};
 struct Sample {
     started: FileTime,
     finished: FileTime,
-    by_pid: HashMap<u32, Arc<str>>,
+    by_pid: HashMap<u32, Hosted>,
+}
+
+struct Hosted {
+    names: Arc<[String]>,
+    joined: Arc<str>,
 }
 
 #[derive(Default)]
@@ -26,12 +31,17 @@ pub struct ServiceMap {
 
 impl ServiceMap {
     pub fn get(&self, pid: u32) -> Option<Arc<str>> {
-        self.map.read().unwrap().by_pid.get(&pid).cloned()
+        self.map
+            .read()
+            .unwrap()
+            .by_pid
+            .get(&pid)
+            .map(|host| host.joined.clone())
     }
 
     /// The SCM reports PIDs, not process instances. Don't attach its sample to a
     /// generation that wasn't known to span the enumeration.
-    pub fn for_instance(&self, proc: &Process) -> Option<Arc<str>> {
+    pub fn for_instance(&self, proc: &Process) -> Option<Arc<[String]>> {
         let sample = self.map.read().unwrap();
         if proc.create_time == 0
             || proc.create_time > sample.started
@@ -39,7 +49,7 @@ impl ServiceMap {
         {
             return None;
         }
-        sample.by_pid.get(&proc.pid).cloned()
+        sample.by_pid.get(&proc.pid).map(|host| host.names.clone())
     }
 
     pub fn refresh(&self) {
@@ -54,7 +64,7 @@ impl ServiceMap {
     }
 }
 
-fn enumerate() -> Option<HashMap<u32, Arc<str>>> {
+fn enumerate() -> Option<HashMap<u32, Hosted>> {
     let scm = unsafe {
         OpenSCManagerW(
             std::ptr::null(),
@@ -120,7 +130,14 @@ fn enumerate() -> Option<HashMap<u32, Arc<str>>> {
             .into_iter()
             .map(|(pid, mut names)| {
                 names.sort();
-                (pid, Arc::from(names.join(",")))
+                let joined = Arc::from(names.join(","));
+                (
+                    pid,
+                    Hosted {
+                        names: names.into(),
+                        joined,
+                    },
+                )
             })
             .collect(),
     )

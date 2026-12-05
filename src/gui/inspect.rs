@@ -1,135 +1,18 @@
-//! Port lookup and process-instance details over the current GUI snapshot.
+//! Process-instance evidence from the current snapshot.
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 
-use crate::model::{fmt_endpoint, Proto, Source};
-use crate::process::Process;
+use crate::model::{fmt_endpoint, Attribution, Source};
 
-use super::snapshot::{ident, Conn, Ident, Snapshot};
-use super::RowRef;
+use super::locale::{tr, Language};
+use super::ports::{bind_state, protocol};
+use super::snapshot::{ident, Conn, Snapshot};
+use super::{accent_color, lifecycle_color};
 
-pub(super) fn ports(
-    ui: &mut egui::Ui,
-    snap: &Snapshot,
-    query: &mut String,
-) -> Option<(Ident, Option<RowRef>)> {
-    ui.add(
-        egui::TextEdit::singleline(query)
-            .font(egui::TextStyle::Monospace)
-            .hint_text("Port"),
-    );
-    let port = if query.trim().is_empty() {
-        None
-    } else {
-        let Some(port) = query.trim().parse::<u16>().ok().filter(|&p| p != 0) else {
-            ui.label("Enter a port from 1 to 65535.");
-            return None;
-        };
-        Some(port)
-    };
-    // The snapshot sorts binds by port. Keep every observed owner and endpoint.
-    let binds = if let Some(port) = port {
-        &snap.binds[snap.binds.partition_point(|b| b.local.port() < port)
-            ..snap.binds.partition_point(|b| b.local.port() <= port)]
-    } else {
-        &snap.binds
-    };
-    let flows: Vec<_> = port.map_or_else(Vec::new, |port| {
-        snap.conns
-            .iter()
-            .filter(|c| matches_port(c, port))
-            .collect()
-    });
+mod deep;
+pub(super) use deep::Inspector;
 
-    let mut selected = None;
-    let row_height = ui
-        .text_style_height(&egui::TextStyle::Body)
-        .max(ui.spacing().interact_size.y);
-    let first_section = 1 + binds.len().max(1);
-    let total = first_section + port.map_or(0, |_| 1 + flows.len().max(1));
-    egui::ScrollArea::vertical()
-        .id_salt("port-results")
-        .show_rows(ui, row_height, total, |ui, rows| {
-            for i in rows {
-                if i == 0 {
-                    ui.strong("TCP listeners and UDP binds");
-                } else if i < first_section {
-                    if let Some(b) = binds.get(i - 1) {
-                        let label = RichText::new(format!(
-                            "{}  {}  {}",
-                            bind_kind(b.proto),
-                            fmt_endpoint(&b.local),
-                            b.proc.as_deref().map_or_else(
-                                || if b.pid == 0 {
-                                    "Owner unavailable".into()
-                                } else {
-                                    format!("PID {} · Instance unavailable", b.pid)
-                                },
-                                process_label,
-                            )
-                        ))
-                        .monospace();
-                        if let Some(p) = &b.proc {
-                            if ui
-                                .add(egui::Button::selectable(false, label).truncate())
-                                .clicked()
-                            {
-                                selected = Some((ident(p), None));
-                            }
-                        } else {
-                            ui.add(egui::Label::new(label.weak()).truncate());
-                        }
-                    } else {
-                        ui.label("No observed binds");
-                    }
-                } else if i == first_section {
-                    ui.strong("Connection matches");
-                } else if let (Some(port), Some(c)) = (port, flows.get(i - first_section - 1)) {
-                    let side = match (c.key.local.port() == port, c.key.remote.port() == port) {
-                        (true, true) => "local and remote",
-                        (true, false) => "local",
-                        _ => "remote",
-                    };
-                    let label = format!(
-                        "{}  {}  →  {}  {}  ·  {} match  ·  {}",
-                        c.key.proto_label(),
-                        c.local,
-                        c.remote,
-                        process_label(&c.proc),
-                        side,
-                        if c.closed.is_some() { "closed" } else { "live" }
-                    );
-                    if ui
-                        .add(
-                            egui::Button::selectable(false, RichText::new(label).monospace())
-                                .truncate(),
-                        )
-                        .clicked()
-                    {
-                        selected = Some((ident(&c.proc), Some(RowRef::of(c))));
-                    }
-                } else {
-                    ui.label("No observed connections match this port");
-                }
-            }
-        });
-    selected
-}
-
-fn matches_port(conn: &Conn, port: u16) -> bool {
-    conn.key.local.port() == port || conn.key.remote.port() == port
-}
-
-fn bind_kind(proto: Proto) -> &'static str {
-    match proto {
-        Proto::Tcp => "TCP listen",
-        Proto::Udp => "UDP bound",
-    }
-}
-
-fn process_label(p: &Process) -> String {
-    format!("{}  PID {}", p.name, p.pid)
-}
+const CHAIN_CONNECTOR: &str = "->";
 
 pub(super) enum DetailAction {
     None,
@@ -142,101 +25,221 @@ pub(super) fn details(
     snap: &Snapshot,
     index: usize,
     flow: Option<&Conn>,
+    lang: Language,
+    inspector: &mut Inspector,
+    hash_enabled: bool,
 ) -> DetailAction {
+    let t = |en, ru| lang.text(en, ru);
     let mut action = DetailAction::None;
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Process flows").clicked() {
+        ui.strong(t("Process details", "Сведения о процессе"));
+        if ui
+            .button(t("Process flows", "Соединения процесса"))
+            .clicked()
+        {
             action = DetailAction::Flows;
         }
-        if ui.button("Close details").clicked() {
+        if ui
+            .small_button("×")
+            .on_hover_text(t("Close details", "Закрыть сведения"))
+            .clicked()
+        {
             action = DetailAction::Close;
         }
     });
-    egui::ScrollArea::vertical().id_salt("details-scroll").show(ui, |ui| {
-        let node = &snap.procs[index];
-        let p = &node.proc;
-        ui.monospace(process_label(p));
-        if !p.is_alive() {
-            ui.label("Exited or no longer inspectable");
-        }
-        if p.path.is_empty() {
-            ui.weak("Executable path unavailable");
-        } else {
-            ui.label(&p.path);
-        }
+    let node = &snap.procs[index];
+    let p = &node.proc;
+    ui.separator();
+    inspector.select(Some(ident(p)));
+    inspector.tabs(ui, lang);
+    if matches!(action, DetailAction::Close) {
+        return action;
+    }
+    inspector.update(ui.ctx(), p, &node.services);
+    let alive = inspector.is_live(p);
+    ui.heading(&p.name);
+    if inspector.show_secondary(ui, p, lang) {
+        return action;
+    }
+    egui::ScrollArea::vertical().id_salt(("details-overview", ident(p))).show(ui, |ui| {
+        field(ui, "PID", &p.pid.to_string(), Some((t("Copy", "Копия"), t("Copy PID", "Копировать PID"))));
+        field(ui, t("Executable", "Файл"), if p.path.is_empty() {
+            t("Path unavailable", "Путь недоступен")
+        } else { &p.path }, (!p.path.is_empty()).then_some((t("Copy", "Копия"), t("Copy executable path", "Копировать путь к файлу"))));
+        detail_row(ui, t("Status", "Состояние"), None, |ui| {
+            lifecycle(ui, alive, lang);
+        });
+        inspector.launch_fields(ui, p, lang, hash_enabled);
         if let Some(flow) = flow {
-            ui.separator();
-            ui.strong(if flow.closed.is_some() { "Closed connection" } else { "Live connection" });
-            ui.monospace(format!("{}  {} → {}", flow.key.proto_label(), flow.local, flow.remote));
-            ui.label(format!("{} · Attribution: {}", source_label(flow.source), flow.attribution.label()));
+            section(ui, if flow.closed.is_some() {
+                t("Closed connection", "Закрытое соединение")
+            } else { t("Live connection", "Активное соединение") });
+            field(ui, t("Protocol", "Протокол"), flow.key.proto_label(), None);
+            field(ui, t("Local", "Локальный"), &flow.local, None);
+            field(ui, t("Remote", "Удалённый"), &flow.remote, None);
+            field(ui, t("Source", "Источник"), source_label(flow.source, lang), None);
+            field(ui, t("Attribution", "Атрибуция"), attribution(flow.attribution, lang), None);
         }
-        ui.separator();
-        ui.strong("Launch context");
-        ui.label("Observed parent chain");
-        let mut current = index;
-        loop {
-            let ancestor = &snap.procs[current];
-            if current != index {
-                let suffix = if !ancestor.proc.is_alive() {
-                    " · exited"
-                } else if ancestor.proc.path.is_empty() {
-                    " · executable path unavailable"
-                } else {
-                    ""
-                };
-                ui.monospace(format!("↳ {}{}", process_label(&ancestor.proc), suffix));
-            }
-            if let Some(parent) = ancestor.parent {
-                current = parent;
-            } else {
-                if ancestor.proc.ppid != 0 {
-                    ui.monospace(format!(
-                        "Parent PID {}: instance unavailable",
-                        ancestor.proc.ppid
-                    ))
-                    .on_hover_text("The parent may have exited before it was observed or could not be inspected.");
-                } else if current == index {
-                    ui.weak("No parent reported");
-                }
-                break;
-            }
+        section(ui, t("Observed launch chain", "Наблюдаемая цепочка запуска"));
+        let chain = launch_chain(snap, index);
+        let root = &snap.procs[chain[0]].proc;
+        if root.ppid != 0 {
+            ui.weak(tr!(lang, "Parent PID {}: instance unavailable", "Родительский PID {}: экземпляр недоступен", root.ppid))
+                .on_hover_text(t("The parent may have exited before it was observed or could not be inspected.",
+                    "Родительский процесс мог завершиться до наблюдения или быть недоступен для проверки."));
         }
-        ui.separator();
-        ui.strong("Windows service evidence");
-        match node.services.as_deref() {
-            Some(names) => {
-                if names.contains(',') {
-                    ui.label("Shared service host; no individual service identified as the launcher");
-                } else {
-                    ui.label("Service reported for this process instance");
+        for (pos, &i) in chain.iter().enumerate() {
+            let ancestor = &snap.procs[i].proc;
+            ui.horizontal_wrapped(|ui| {
+                if pos != 0 {
+                    ui.colored_label(accent_color(ui.visuals()), CHAIN_CONNECTOR);
                 }
-                for name in names.split(',') {
-                    ui.monospace(name);
-                }
-            }
-            None => {
-                ui.weak("No service mapping available for this instance");
-            }
+                let label = RichText::new(format!("{}  ({})", ancestor.name, ancestor.pid)).monospace();
+                ui.label(if i == index { label.strong() } else { label });
+                if !ancestor.is_alive() { lifecycle(ui, false, lang); }
+            });
         }
+        section(ui, t("Windows service evidence", "Данные о службах Windows"));
+        inspector.services(ui, p, node.services.as_deref(), lang);
 
         let owner = ident(p);
         let mut binds = snap.binds.iter().filter(|b| b.proc.as_deref().is_some_and(|p| ident(p) == owner)).peekable();
         if binds.peek().is_some() {
-            ui.separator();
-            ui.strong("Observed binds");
-            ui.label(format!("Socket table · Attribution: {}", p.attribution.label()));
+            section(ui, t("Observed binds", "Наблюдаемые привязки"));
+            ui.weak(tr!(lang, "Socket table · Attribution: {}", "Таблица сокетов · Атрибуция: {}", attribution(p.attribution, lang)));
             for b in binds {
-                ui.monospace(format!("{}  {}", bind_kind(b.proto), fmt_endpoint(&b.local)));
+                detail_row(ui, protocol(b.proto), None, |ui| {
+                    ui.add(egui::Label::new(RichText::new(fmt_endpoint(&b.local)).monospace()).wrap());
+                    ui.colored_label(ui.visuals().warn_fg_color, bind_state(b.proto, lang));
+                });
             }
         }
     });
     action
 }
 
-fn source_label(source: Source) -> &'static str {
+pub(super) fn lifecycle(ui: &mut egui::Ui, alive: bool, lang: Language) {
+    let text = if alive {
+        lang.text("Live", "Активен")
+    } else {
+        lang.text("Exited", "Завершён")
+    };
+    ui.colored_label(lifecycle_color(ui.visuals(), alive), text);
+}
+
+pub(super) fn launch_chain(snap: &Snapshot, target: usize) -> Vec<usize> {
+    let mut chain = vec![target];
+    let mut parent = snap.procs[target].parent;
+    while let Some(i) = parent {
+        chain.push(i);
+        parent = snap.procs[i].parent;
+    }
+    chain.reverse();
+    chain
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.strong(title);
+}
+
+fn detail_row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    copy: Option<(&str, &str, &str)>,
+    value: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let key_width = (ui.available_width() * 0.42).min(112.0).floor();
+    let column = Layout::top_down(Align::Min);
+    // Measure both columns in this pass. A wrapped value must take up its full height
+    // before the parent positions the next row, including when the panel is resized.
+    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(key_width, 0.0), column, |ui| {
+            ui.set_width(key_width);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{label}:")).color(accent_color(ui.visuals())),
+                )
+                .wrap(),
+            );
+            if let Some((button, tip, text)) = copy {
+                if ui.small_button(button).on_hover_text(tip).clicked() {
+                    ui.ctx().copy_text(text.to_owned());
+                }
+            }
+        });
+        ui.vertical(value).inner
+    })
+}
+
+fn field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    copy: Option<(&str, &str)>,
+) -> egui::InnerResponse<egui::Response> {
+    detail_row(
+        ui,
+        label,
+        copy.map(|(button, tip)| (button, tip, value)),
+        |ui| ui.add(egui::Label::new(RichText::new(value).monospace()).wrap()),
+    )
+}
+
+fn source_label(source: Source, lang: Language) -> &'static str {
     match source {
         Source::Etw => "ETW",
-        Source::Poll => "Socket table",
-        Source::Snapshot => "Initial socket table",
+        Source::Poll => lang.text("Socket table", "Таблица сокетов"),
+        Source::Snapshot => lang.text("Initial socket table", "Начальная таблица сокетов"),
+    }
+}
+
+fn attribution(attribution: Attribution, lang: Language) -> &'static str {
+    match attribution {
+        Attribution::Exact => lang.text("Exact", "Точная"),
+        Attribution::Inferred => lang.text("Inferred", "Косвенная"),
+        Attribution::Exited => lang.text("Process exited", "Процесс завершился"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_value_fits_and_moves_the_next_row_down_after_resize() {
+        let ctx = egui::Context::default();
+        let path = format!(r"C:\Программы\{}\netattrib.exe", "LongDirectory".repeat(12));
+        for width in [540.0, 220.0, 280.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let right = ui.available_rect_before_wrap().right();
+                let single_line = ui.text_style_height(&egui::TextStyle::Monospace);
+                let executable = field(ui, "Файл", &path, Some(("Копия", "Копировать путь")));
+                let status = detail_row(ui, "Состояние", None, |ui| {
+                    lifecycle(ui, true, Language::Russian)
+                });
+                assert!(executable.inner.rect.height() > single_line);
+                assert!(executable.inner.rect.right() <= right + 1.0);
+                assert!(status.response.rect.top() >= executable.inner.rect.bottom());
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn launch_chain_connector_is_available_in_the_ui_font() {
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            assert!(ui.fonts_mut(|fonts| fonts.has_glyphs(&font, CHAIN_CONNECTOR)));
+        });
+        output.textures_delta.clear();
     }
 }

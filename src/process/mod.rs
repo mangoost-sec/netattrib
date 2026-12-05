@@ -15,6 +15,7 @@
 //! start/stop events, or (polling mode) a per-cycle snapshot. Exited generations are kept
 //! for a grace period so late events still attribute correctly.
 
+pub mod details;
 pub mod enrich;
 pub mod hash;
 pub mod query;

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::Storage;
 
-use super::{ColumnWidths, Scope, COLUMNS, MAX_COLUMN_WIDTH};
+use super::{locale::Language, ColumnWidths, Scope, COLUMNS, MAX_COLUMN_WIDTH};
 
 pub const PORTABLE_FILE: &str = "netattrib.settings.ron";
 /// eframe's app id: names the default store's directory.
@@ -20,6 +20,7 @@ const KEY_HIDE_NOISE: &str = "netattrib.hide_noise";
 const KEY_KEEP_HISTORY: &str = "netattrib.keep_history";
 const KEY_NETWORK_ONLY: &str = "netattrib.network_only";
 const KEY_SCOPE: &str = "netattrib.scope";
+const KEY_LANGUAGE: &str = "netattrib.language";
 /// Comma-separated pixel widths, in table column order.
 const KEY_COLUMN_WIDTHS: &str = "netattrib.column_widths";
 
@@ -29,6 +30,7 @@ pub struct Settings {
     pub keep_history: bool,
     pub network_only: bool,
     pub scope: Scope,
+    pub language: Language,
     pub column_widths: ColumnWidths,
 }
 
@@ -39,6 +41,7 @@ impl Default for Settings {
             keep_history: super::KEEP_HISTORY,
             network_only: false,
             scope: Scope::All,
+            language: Language::default(),
             column_widths: super::default_column_widths(),
         }
     }
@@ -59,6 +62,8 @@ impl Settings {
         s.hide_noise = flag(KEY_HIDE_NOISE, s.hide_noise);
         s.keep_history = flag(KEY_KEEP_HISTORY, s.keep_history);
         s.network_only = flag(KEY_NETWORK_ONLY, s.network_only);
+        s.language =
+            Language::from_code(st.get_string(KEY_LANGUAGE).as_deref().unwrap_or_default());
         s.scope = match st.get_string(KEY_SCOPE).as_deref() {
             Some("user") => Scope::User,
             Some("system") => Scope::System,
@@ -77,6 +82,7 @@ impl Settings {
         st.set_string(KEY_HIDE_NOISE, self.hide_noise.to_string());
         st.set_string(KEY_KEEP_HISTORY, self.keep_history.to_string());
         st.set_string(KEY_NETWORK_ONLY, self.network_only.to_string());
+        st.set_string(KEY_LANGUAGE, self.language.code().into());
         let scope = match self.scope {
             Scope::All => "all",
             Scope::User => "user",
@@ -157,19 +163,23 @@ mod tests {
             keep_history: false,
             network_only: true,
             scope: Scope::System,
+            language: Language::Russian,
             column_widths: [210.0, 50.0, 120.0, 260.0, 90.0, 40.0, 100.0, 60.0, 61.0],
         };
         changed.save(&mut st);
         assert_eq!(Settings::load(Some(&st)), changed);
         assert_eq!(st.0[KEY_SCOPE], "system");
+        assert_eq!(st.0[KEY_LANGUAGE], "ru");
         assert_eq!(st.0[KEY_COLUMN_WIDTHS], "210,50,120,260,90,40,100,60,61");
 
         // A hand-edited or damaged value falls back to its default; the rest still load.
         st.0.insert(KEY_HIDE_NOISE.into(), "maybe".into());
         st.0.insert(KEY_SCOPE.into(), "everyone".into());
+        st.0.insert(KEY_LANGUAGE.into(), "unknown".into());
         let loaded = Settings::load(Some(&st));
         assert!(loaded.hide_noise && loaded.network_only);
         assert_eq!(loaded.scope, Scope::All);
+        assert_eq!(loaded.language, Language::English);
         assert_eq!(loaded.column_widths, changed.column_widths);
     }
 

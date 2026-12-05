@@ -113,12 +113,13 @@ pub struct LocalLink {
 }
 
 impl LocalLink {
-    pub fn label(&self) -> String {
+    pub fn label(&self, lang: super::locale::Language) -> String {
+        use super::locale::tr;
         match (&self.peer, self.inbound) {
-            (Some(p), false) => format!("via {} ({})", p.name, p.pid),
-            (Some(p), true) => format!("from {} ({})", p.name, p.pid),
-            (None, false) => "local service".into(),
-            (None, true) => "local client".into(),
+            (Some(p), false) => tr!(lang, "via {} ({})", "через {} ({})", p.name, p.pid),
+            (Some(p), true) => tr!(lang, "from {} ({})", "от {} ({})", p.name, p.pid),
+            (None, false) => lang.text("local service", "локальная служба").into(),
+            (None, true) => lang.text("local client", "локальный клиент").into(),
         }
     }
 }
@@ -127,7 +128,7 @@ pub struct Node {
     pub proc: Arc<Process>,
     /// Lower-cased name and hosted services (process filter).
     pub search: String,
-    pub services: Option<Arc<str>>,
+    pub services: Option<Arc<[String]>>,
     pub account: Account,
     pub parent: Option<usize>,
     /// Ordered by creation time, like Process Explorer's tree.
@@ -161,11 +162,11 @@ impl Account {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, lang: super::locale::Language) -> &'static str {
         match self {
-            Account::User => "current user",
-            Account::System => "system / service",
-            Account::Other => "other user",
+            Account::User => lang.text("current user", "текущий пользователь"),
+            Account::System => lang.text("system / service", "система / служба"),
+            Account::Other => lang.text("other user", "другой пользователь"),
         }
     }
 }
@@ -480,9 +481,9 @@ impl TreeBuilder {
         self.index.insert(ident(&p), i);
         let services = enr.services.for_instance(&p);
         let mut search = p.name.to_lowercase();
-        if let Some(s) = &services {
+        for name in services.as_deref().unwrap_or_default() {
             search.push(' ');
-            search.push_str(&s.to_lowercase());
+            search.push_str(&name.to_lowercase());
         }
         self.nodes.push(Node {
             account: Account::of(&p, self.me.as_deref()),
@@ -807,10 +808,16 @@ mod tests {
         let client = conns[0].link.as_ref().unwrap();
         assert!(!client.inbound);
         assert_eq!(client.peer.as_ref().unwrap().name, "xray.exe");
-        assert_eq!(client.label(), "via xray.exe (50)");
+        assert_eq!(
+            client.label(super::super::locale::Language::English),
+            "via xray.exe (50)"
+        );
         let server = conns[1].link.as_ref().unwrap();
         assert!(server.inbound);
-        assert_eq!(server.label(), "from WINWORD.EXE (40)");
+        assert_eq!(
+            server.label(super::super::locale::Language::English),
+            "from WINWORD.EXE (40)"
+        );
         let lone = conns[2].link.as_ref().unwrap();
         assert!(!lone.inbound && lone.peer.is_none());
         assert!(conns[3].link.is_none());
