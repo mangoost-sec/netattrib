@@ -3,7 +3,7 @@
 Builds netattrib in release mode and packages it for a GitHub release.
 
 .DESCRIPTION
-Writes, into a fresh dist\ directory:
+Writes into dist\, replacing only the selected version's files:
   netattrib-v<version>-windows-x64.zip         netattrib.exe, README.md, README_RU.md, LICENSE
   netattrib-v<version>-windows-x64.zip.sha256  "<sha256>  <zip name>" (sha256sum format, so both
                                                `sha256sum -c` and Get-FileHash can check it)
@@ -48,12 +48,11 @@ try {
     }
 
     $dist = Join-Path $root 'dist'
-    if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-    New-Item -ItemType Directory -Path $dist | Out-Null
+    New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
     # The four files sit at the root of the archive.
     $zip = Join-Path $dist "$name.zip"
-    Compress-Archive -Path $files -DestinationPath $zip -CompressionLevel Optimal
+    Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal -Force
 
     # .NET directly rather than Get-FileHash: Windows PowerShell started from PowerShell 7
     # inherits its module path and may fail to load the module Get-FileHash lives in.
