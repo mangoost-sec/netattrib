@@ -31,14 +31,18 @@ use std::sync::{Arc, OnceLock};
 use crate::filter::Filter;
 use crate::model::Attribution;
 use crate::util::{FileTime, TICKS_PER_MS, TICKS_PER_SEC};
+#[cfg(not(test))]
+use query as source;
 use query::SnapEntry;
 pub use query::UserInfo;
 use signature::Signature;
+#[cfg(test)]
+use tests::source;
 
-/// Tolerance between the kernel's CreateTime and ETW event timestamps.
-const CREATE_SKEW: u64 = 10 * TICKS_PER_MS;
-/// Window after exit during which a *new* flow may still be attributed to a dead process.
+/// Only corroborated tail events on an existing tuple may outlive its owner.
 const EXIT_GRACE: u64 = 500 * TICKS_PER_MS;
+/// Coalesce unresolved observations only; a placeholder is never a real owner.
+const PLACEHOLDER_REUSE: u64 = 500 * TICKS_PER_MS;
 /// How long exited generations are retained once nothing references them.
 const RETAIN_EXITED: u64 = 120 * TICKS_PER_SEC;
 
@@ -260,20 +264,39 @@ impl ProcessTable {
         });
     }
 
-    /// The generation of `pid` alive at `ts`, if known.
+    /// Select the newest eligible start *before* checking its end. Never resurrect
+    /// an older generation in the gap between a stop and the next start.
+    fn generation_at(&self, pid: u32, ts: FileTime) -> Option<&Arc<Process>> {
+        self.by_pid
+            .get(&pid)?
+            .iter()
+            .rev()
+            .find(|g| !g.placeholder && g.create_time <= ts)
+    }
+
     pub fn lookup(&self, pid: u32, ts: FileTime) -> Option<Arc<Process>> {
-        let gens = self.by_pid.get(&pid)?;
-        for g in gens.iter().rev() {
-            if !g.placeholder && g.create_time <= ts.saturating_add(CREATE_SKEW) {
-                return match g.exit_time() {
-                    None => Some(g.clone()),
-                    Some(exit) if ts <= exit + EXIT_GRACE => Some(g.clone()),
-                    // Event postdates this instance's death and no newer instance is known.
-                    Some(_) => None,
-                };
-            }
-        }
-        None
+        self.generation_at(pid, ts)
+            .filter(|g| g.exit_time().is_none_or(|exit| ts < exit))
+            .cloned()
+    }
+
+    /// Only for an already-bound flow, never a new owner or lifecycle start.
+    pub fn is_tail(&self, bound: &Arc<Process>, ts: FileTime) -> bool {
+        bound
+            .exit_time()
+            .is_some_and(|exit| ts >= exit && ts - exit <= EXIT_GRACE)
+            && self
+                .generation_at(bound.pid, ts)
+                .is_some_and(|g| Arc::ptr_eq(g, bound))
+    }
+
+    /// Insertion may deduplicate to an already exited generation, or retire the
+    /// inserted generation immediately if a newer one was known first.
+    fn bind_inferred(&mut self, seed: Seed, ts: FileTime) -> Arc<Process> {
+        let pid = seed.pid;
+        self.insert(seed);
+        self.lookup(pid, ts)
+            .unwrap_or_else(|| self.placeholder(pid, ts))
     }
 
     /// Lookup, falling back to an on-demand query that still refuses to bind an event to a
@@ -282,40 +305,40 @@ impl ProcessTable {
         if let Some(p) = self.lookup(pid, ts) {
             return p;
         }
-        if let Some(h) = query::open_limited(pid) {
-            if let Some(ct) = query::create_time_of(&h) {
-                if ct <= ts + CREATE_SKEW {
-                    let path = query::image_path(pid, Some(&h)).unwrap_or_default();
+        if let Some(h) = source::open_limited(pid) {
+            if let Some(ct) = source::create_time_of(&h) {
+                if ct <= ts {
+                    let path = source::image_path(pid, Some(&h)).unwrap_or_default();
                     let name = if path.is_empty() {
                         format!("pid{}", pid)
                     } else {
                         file_name(&path).to_string()
                     };
-                    let ppid = query::snapshot()
+                    let ppid = source::snapshot()
                         .ok()
                         .and_then(|s| s.into_iter().find(|e| e.pid == pid).map(|e| e.ppid))
                         .unwrap_or(0);
-                    return self.insert(Seed {
-                        pid,
-                        ppid,
-                        create_time: ct,
-                        session_id: 0,
-                        name,
-                        path,
-                        attribution: Attribution::Inferred,
-                        exit_time: None,
-                    });
+                    return self.bind_inferred(
+                        Seed {
+                            pid,
+                            ppid,
+                            create_time: ct,
+                            session_id: 0,
+                            name,
+                            path,
+                            attribution: Attribution::Inferred,
+                            exit_time: None,
+                        },
+                        ts,
+                    );
                 }
             }
-        } else if let Ok(snap) = query::snapshot() {
+        } else if let Ok(snap) = source::snapshot() {
             // Handle denied (protected / other session): the snapshot still has creation time.
-            if let Some(e) = snap
-                .iter()
-                .find(|e| e.pid == pid && e.create_time <= ts + CREATE_SKEW)
-            {
+            if let Some(e) = snap.iter().find(|e| e.pid == pid && e.create_time <= ts) {
                 let mut seed = seed_from_snapshot(e);
                 seed.attribution = Attribution::Inferred;
-                return self.insert(seed);
+                return self.bind_inferred(seed, ts);
             }
         }
         // Owner is gone (or the PID now belongs to a younger process): placeholder.
@@ -327,7 +350,7 @@ impl ProcessTable {
             gens.iter().rev().find(|g| {
                 g.placeholder
                     && g.exit_time()
-                        .is_some_and(|exit| ts >= exit && ts - exit <= EXIT_GRACE)
+                        .is_some_and(|exit| ts >= exit && ts - exit <= PLACEHOLDER_REUSE)
             })
         }) {
             return p.clone();
@@ -377,15 +400,12 @@ fn seed_from_snapshot(e: &SnapEntry) -> Seed {
         0 => ("System Idle Process".to_string(), String::new()),
         4 => ("System".to_string(), String::new()),
         pid => {
-            let h = query::open_limited(pid);
-            // Verify the handle refers to the same instance as the snapshot entry.
-            let h = h.filter(|h| query::create_time_of(h) == Some(e.create_time));
-            let path = query::image_path(pid, h.as_ref()).unwrap_or_default();
-            let path = if path.contains('\\') {
-                path
-            } else {
-                String::new()
-            };
+            // Never retry by PID: it may already refer to a replacement process.
+            let path = source::open_limited(pid)
+                .filter(|h| e.create_time != 0 && source::create_time_of(h) == Some(e.create_time))
+                .and_then(|h| source::image_path_win32(&h))
+                .filter(|p| p.contains('\\'))
+                .unwrap_or_default();
             let name = if e.name.is_empty() {
                 file_name(&path).to_string()
             } else {
@@ -411,6 +431,95 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    pub(super) mod source {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+
+        thread_local! {
+            pub static HANDLE: Cell<Option<Option<FileTime>>> = const { Cell::new(None) };
+            pub static SNAP: RefCell<Vec<SnapEntry>> = const { RefCell::new(Vec::new()) };
+            pub static WIN32_FAILS: Cell<bool> = const { Cell::new(false) };
+            pub static PID_CALLS: Cell<u32> = const { Cell::new(0) };
+        }
+
+        pub fn open_limited(_: u32) -> Option<Option<FileTime>> {
+            HANDLE.get()
+        }
+        pub fn create_time_of(h: &Option<FileTime>) -> Option<FileTime> {
+            *h
+        }
+        pub fn snapshot() -> std::io::Result<Vec<SnapEntry>> {
+            Ok(SNAP.with_borrow(Clone::clone))
+        }
+        pub fn image_path_win32(_: &Option<FileTime>) -> Option<String> {
+            (!WIN32_FAILS.get()).then(|| r"C:\A.exe".into())
+        }
+        pub fn image_path_nt(_: u32) -> Option<String> {
+            PID_CALLS.set(PID_CALLS.get() + 1);
+            Some(r"C:\other\B.exe".into())
+        }
+        pub fn image_path(pid: u32, h: Option<&Option<FileTime>>) -> Option<String> {
+            h.and_then(image_path_win32).or_else(|| image_path_nt(pid))
+        }
+    }
+
+    fn entry(ct: u64) -> SnapEntry {
+        SnapEntry {
+            pid: 333,
+            ppid: 1,
+            create_time: ct,
+            session_id: 1,
+            name: "A.exe".into(),
+        }
+    }
+
+    #[test]
+    fn rejected_snapshot_handle_never_queries_by_pid() {
+        for (expected, handle) in [
+            (1, Some(Some(8))),
+            (1, Some(None)),
+            (1, None),
+            (0, Some(Some(0))),
+        ] {
+            source::HANDLE.set(handle);
+            source::PID_CALLS.set(0);
+            let f = Filter::new(&[], &[r"C:\other\B.exe".into()], &[], false);
+            let mut t = ProcessTable::new(f, channel().0);
+            let p = t.insert(seed_from_snapshot(&entry(expected)));
+            assert_eq!(source::PID_CALLS.get(), 0);
+            assert_eq!(
+                (&*p.name, &*p.path, &*p.key, p.included),
+                ("A.exe", "", "a.exe", false)
+            );
+        }
+        source::HANDLE.set(Some(Some(1)));
+        assert_eq!(seed_from_snapshot(&entry(1)).path, r"C:\A.exe");
+        source::WIN32_FAILS.set(true);
+        assert!(seed_from_snapshot(&entry(1)).path.is_empty());
+        source::WIN32_FAILS.set(false);
+        assert_eq!(source::PID_CALLS.get(), 0);
+    }
+
+    #[test]
+    fn on_demand_requires_containment_even_after_deduplication() {
+        let ts = 4 * TICKS_PER_SEC;
+        for handle in [true, false] {
+            for (ct, exit) in [(ts + 1, None), (ts - 1, Some(ts)), (ts, None)] {
+                let mut t = ProcessTable::new(Filter::default(), channel().0);
+                source::HANDLE.set(handle.then_some(Some(ct)));
+                source::SNAP.set(vec![entry(ct)]);
+                if let Some(end) = exit {
+                    t.on_exit(333, ct, end, "A.exe");
+                }
+                assert_eq!(
+                    t.resolve(333, ts).placeholder,
+                    ct != ts,
+                    "handle={handle}, ct={ct}"
+                );
+            }
+        }
+    }
+
     fn seed(pid: u32, ct: FileTime, name: &str) -> Seed {
         Seed {
             pid,
@@ -434,11 +543,9 @@ mod tests {
         t.insert(seed(4512, 30 * s, "evil.exe"));
 
         assert_eq!(t.lookup(4512, 15 * s).unwrap().name, "winword.exe");
-        // Within the exit grace window the dead instance still owns late events.
-        assert_eq!(
-            t.lookup(4512, 20 * s + 100 * TICKS_PER_MS).unwrap().name,
-            "winword.exe"
-        );
+        // Retention and already-bound tail handling do not permit fresh bindings.
+        assert!(t.lookup(4512, 20 * s).is_none());
+        assert!(t.lookup(4512, 20 * s + 100 * TICKS_PER_MS).is_none());
         // Between death and rebirth nobody owns the PID.
         assert!(t.lookup(4512, 25 * s).is_none());
         assert_eq!(t.lookup(4512, 31 * s).unwrap().name, "evil.exe");

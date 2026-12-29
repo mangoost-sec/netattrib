@@ -17,28 +17,41 @@
 //! property name through TDH.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
-use windows_sys::core::{GUID, PCWSTR};
+use windows_sys::core::{w, GUID, PCWSTR};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
+    ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_CTX_CLOSE_PENDING,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
+};
+#[cfg(not(test))]
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    CloseTrace, ControlTraceW, QueryAllTracesW, StartTraceW,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, QueryAllTracesW,
-    StartTraceW, TdhGetProperty, TdhGetPropertySize, CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS,
-    ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
-    EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, WNODE_FLAG_TRACED_GUID,
+    EnableTraceEx2, OpenTraceW, ProcessTrace, TdhGetProperty, TdhGetPropertySize,
+    CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR,
+    WNODE_FLAG_TRACED_GUID,
+};
+#[cfg(test)]
+mod regression;
+#[cfg(test)]
+use regression::{
+    close as CloseTrace, control as ControlTraceW, enumerate as QueryAllTracesW,
+    start as StartTraceW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 use crate::aggregate::Engine;
+use crate::console;
 use crate::dns::{parse_query_results, Dns};
 use crate::model::{canonical, DnsAnswer, FlowKey, Proto};
 use crate::process::query::normalize_nt_path;
@@ -152,48 +165,41 @@ pub fn parse_kernel_network(id: u16, data: &[u8], ts: FileTime) -> Option<NetEve
 // ---------------------------------------------------------------------------------------
 
 /// `EVENT_TRACE_PROPERTIES` followed by room for the logger and log file names.
+#[repr(C)]
 struct Props {
-    buf: Vec<u64>,
+    header: EVENT_TRACE_PROPERTIES,
+    logger: [u16; 1024],
+    file: [u16; 1024],
 }
 
 impl Props {
-    const NAME_BYTES: usize = 1024 * 2;
-
+    // Inline storage: the forced console/panic path must not allocate.
     fn new() -> Self {
-        let size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 2 * Self::NAME_BYTES;
-        let mut p = Props {
-            buf: vec![0u64; size / 8 + 1],
+        let mut p = Self {
+            header: EVENT_TRACE_PROPERTIES::default(),
+            logger: [0; 1024],
+            file: [0; 1024],
         };
-        let props = p.get_mut();
-        props.Wnode.BufferSize = size as u32;
-        props.LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-        props.LogFileNameOffset =
-            (std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + Self::NAME_BYTES) as u32;
+        p.header.Wnode.BufferSize = std::mem::size_of::<Self>() as u32;
+        p.header.LoggerNameOffset = std::mem::offset_of!(Self, logger) as u32;
+        p.header.LogFileNameOffset = std::mem::offset_of!(Self, file) as u32;
         p
     }
 
-    fn get_mut(&mut self) -> &mut EVENT_TRACE_PROPERTIES {
-        unsafe { &mut *(self.buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) }
-    }
-
     fn ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
-        self.buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES
+        std::ptr::from_mut(self).cast()
     }
 
-    fn logger_name(&self) -> String {
-        let props = unsafe { &*(self.buf.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
-        let off = props.LoggerNameOffset as usize;
-        let bytes = unsafe {
-            std::slice::from_raw_parts((self.buf.as_ptr() as *const u8).add(off), Self::NAME_BYTES)
-        };
-        let wide: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        from_wide(&wide)
+    fn logger_name(&self) -> Option<String> {
+        if self.header.LoggerNameOffset as usize != std::mem::offset_of!(Self, logger) {
+            return None;
+        }
+        let end = self.logger.iter().position(|&c| c == 0)?;
+        String::from_utf16(&self.logger[..end]).ok()
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SessionStats {
     pub events_lost: u32,
     pub realtime_buffers_lost: u32,
@@ -201,12 +207,56 @@ pub struct SessionStats {
 
 pub struct EtwSession {
     name: String,
-    name_w: Vec<u16>,
     handle: CONTROLTRACE_HANDLE,
+    stop_result: OnceLock<Result<Option<SessionStats>, u32>>,
 }
 
-/// Session name used by the console control handler for an emergency stop on window close.
-static ACTIVE_SESSION: OnceLock<Vec<u16>> = OnceLock::new();
+// A single controller per process. Never stop by name, including in the panic hook.
+static ACTIVE_SESSION: AtomicU64 = AtomicU64::new(0);
+const STARTING: u64 = u64::MAX;
+const STOPPING: u64 = u64::MAX - 1;
+
+// A PID-shaped name alone is not evidence that we created a logger. Leave older,
+// unmarked sessions alone. Each concurrent netattrib PID needs its own session GUID.
+fn session_guid(pid: u32) -> GUID {
+    GUID::from_u128(0x378c98f1_5b8d_43c6_a169_263a00000000 | u128::from(pid))
+}
+
+fn control(handle: CONTROLTRACE_HANDLE, op: u32) -> Result<SessionStats, u32> {
+    let mut props = Props::new();
+    let rc = unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), op) };
+    if rc != ERROR_SUCCESS {
+        return Err(rc);
+    }
+    Ok(SessionStats {
+        events_lost: props.header.EventsLost,
+        realtime_buffers_lost: props.header.RealTimeBuffersLost,
+    })
+}
+
+/// Claim STOP exclusively. Retain the emergency target only on unconfirmed failure.
+fn stop_owned(handle: CONTROLTRACE_HANDLE) -> Result<Option<SessionStats>, u32> {
+    match ACTIVE_SESSION.compare_exchange(
+        handle.Value,
+        STOPPING,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {}
+        Err(0) => return Ok(None), // already stopped by the console handler
+        Err(_) => return Err(ERROR_BUSY),
+    }
+    let result = match control(handle, EVENT_TRACE_CONTROL_STOP) {
+        Ok(stats) => Ok(Some(stats)),
+        Err(ERROR_WMI_INSTANCE_NOT_FOUND) => Ok(None),
+        Err(code) => Err(code),
+    };
+    ACTIVE_SESSION.store(
+        if result.is_ok() { 0 } else { handle.Value },
+        Ordering::SeqCst,
+    );
+    result
+}
 
 impl EtwSession {
     /// Starts a real-time session. Fails with `ERROR_ACCESS_DENIED` (5) unless the caller is
@@ -217,7 +267,8 @@ impl EtwSession {
                 .map(|n| n.get() as u32)
                 .unwrap_or(4);
             let mut props = Props::new();
-            let p = props.get_mut();
+            let p = &mut props.header;
+            p.Wnode.Guid = session_guid(std::process::id());
             p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
             p.Wnode.ClientContext = 1; // QPC timestamps (converted to FILETIME on delivery)
             p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
@@ -232,22 +283,34 @@ impl EtwSession {
             props
         }
         let name_w = wide(name);
+        let mut props = session_props();
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
-        let mut rc = unsafe { StartTraceW(&mut handle, name_w.as_ptr(), session_props().ptr()) };
-        if rc == ERROR_ALREADY_EXISTS {
-            // Leftover from a crashed run with the same PID-derived name: replace it.
-            stop_by_name(name);
-            rc = unsafe { StartTraceW(&mut handle, name_w.as_ptr(), session_props().ptr()) };
+        ACTIVE_SESSION
+            .compare_exchange(0, STARTING, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| ERROR_ALREADY_EXISTS)?;
+        if console::stop_requested() {
+            ACTIVE_SESSION.store(0, Ordering::SeqCst);
+            return Err(ERROR_CANCELLED);
         }
+        let rc = unsafe { StartTraceW(&mut handle, name_w.as_ptr(), props.ptr()) };
         if rc != ERROR_SUCCESS {
+            // In particular, a name collision is NOT permission to stop the other session.
+            ACTIVE_SESSION.store(0, Ordering::SeqCst);
             return Err(rc);
         }
-        let _ = ACTIVE_SESSION.set(name_w.clone());
-        Ok(EtwSession {
+        ACTIVE_SESSION.store(handle.Value, Ordering::SeqCst);
+        let session = EtwSession {
             name: name.to_string(),
-            name_w,
             handle,
-        })
+            stop_result: OnceLock::new(),
+        };
+        // The handler may have signalled while StartTraceW was in flight, even
+        // if its bounded wait expired before the handle became available.
+        if console::stop_requested() {
+            session.stop()?;
+            return Err(ERROR_CANCELLED);
+        }
+        Ok(session)
     }
 
     pub fn name(&self) -> &str {
@@ -300,112 +363,105 @@ impl EtwSession {
     }
 
     pub fn stats(&self) -> Option<SessionStats> {
-        let mut props = Props::new();
-        let rc = unsafe {
-            ControlTraceW(
-                self.handle,
-                std::ptr::null(),
-                props.ptr(),
-                EVENT_TRACE_CONTROL_QUERY,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        let p = props.get_mut();
-        Some(SessionStats {
-            events_lost: p.EventsLost,
-            realtime_buffers_lost: p.RealTimeBuffersLost,
-        })
+        control(self.handle, EVENT_TRACE_CONTROL_QUERY).ok()
     }
 
-    /// Delivers all non-empty buffers to the consumer now instead of at the next FlushTimer
-    /// tick (1 s is the documented minimum for the timer itself).
-    pub fn flush(&self) {
-        let mut props = Props::new();
-        unsafe {
-            ControlTraceW(
-                self.handle,
-                std::ptr::null(),
-                props.ptr(),
-                EVENT_TRACE_CONTROL_FLUSH,
-            )
-        };
+    /// Deliver non-empty buffers before the next timer tick.
+    pub fn flush(&self) -> Result<(), u32> {
+        control(self.handle, EVENT_TRACE_CONTROL_FLUSH).map(|_| ())
     }
 
-    pub fn stop(&self) {
-        let mut props = Props::new();
-        unsafe {
-            ControlTraceW(
-                self.handle,
-                self.name_w.as_ptr(),
-                props.ptr(),
-                EVENT_TRACE_CONTROL_STOP,
-            )
-        };
+    /// Final properties on success; None means the session was already absent.
+    pub fn stop(&self) -> Result<Option<SessionStats>, u32> {
+        *self.stop_result.get_or_init(|| stop_owned(self.handle))
     }
 }
 
 impl Drop for EtwSession {
     fn drop(&mut self) {
-        self.stop();
+        if self.stop_result.get().is_none() {
+            let _ = self.stop();
+        }
     }
 }
 
-pub fn stop_by_name(name: &str) -> u32 {
-    let w = wide(name);
-    let mut props = Props::new();
-    unsafe {
-        ControlTraceW(
-            CONTROLTRACE_HANDLE { Value: 0 },
-            w.as_ptr(),
-            props.ptr(),
-            EVENT_TRACE_CONTROL_STOP,
-        )
-    }
-}
-
-/// Called from the console control handler when the window is closing: there is no time
-/// for an orderly shutdown, but a real-time session must not outlive us.
+/// Signal intent before checking the handle. If StartTrace is in progress give it a
+/// bounded opportunity to publish the result; never take a lock in the handler.
 pub fn emergency_stop() {
-    if let Some(w) = ACTIVE_SESSION.get() {
-        let mut props = Props::new();
-        unsafe {
-            ControlTraceW(
-                CONTROLTRACE_HANDLE { Value: 0 },
-                w.as_ptr(),
-                props.ptr(),
-                EVENT_TRACE_CONTROL_STOP,
-            )
-        };
+    console::request_stop();
+    let start = std::time::Instant::now();
+    loop {
+        match ACTIVE_SESSION.load(Ordering::SeqCst) {
+            0 => return,
+            STARTING | STOPPING => {
+                if start.elapsed() >= std::time::Duration::from_millis(250) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            value => {
+                let _ = stop_owned(CONTROLTRACE_HANDLE { Value: value });
+                return;
+            }
+        }
     }
 }
 
-/// Stops `NetAttrib-<pid>` sessions whose owning PID is no longer a running netattrib.
-/// Real-time sessions survive process death and the system-wide limit is 64.
-pub fn cleanup_stale_sessions(is_ours_alive: impl Fn(u32) -> bool) -> Vec<String> {
+pub fn cleanup_stale_sessions() -> Vec<String> {
+    use crate::process::query;
+    sweep(query::snapshot(), |pid| {
+        query::open_limited(pid)
+            .map(|_| ())
+            .ok_or_else(crate::win::last_error)
+    })
+}
+
+fn sweep(
+    snap: std::io::Result<Vec<crate::process::query::SnapEntry>>,
+    recheck: impl Fn(u32) -> Result<(), u32>,
+) -> Vec<String> {
+    let Ok(snap) = snap else { return Vec::new() };
+    // A full system snapshot must include System and the caller itself.
+    if !snap.iter().any(|e| e.pid == 4) || !snap.iter().any(|e| e.pid == std::process::id()) {
+        return Vec::new();
+    }
     const MAX: usize = 64;
     let mut storage: Vec<Props> = (0..MAX).map(|_| Props::new()).collect();
     let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = storage.iter_mut().map(|p| p.ptr()).collect();
     let mut count = 0u32;
     let rc = unsafe { QueryAllTracesW(ptrs.as_mut_ptr(), MAX as u32, &mut count) };
-    if rc != ERROR_SUCCESS {
+    if rc != ERROR_SUCCESS || count as usize > MAX {
         return Vec::new();
     }
     let mut stopped = Vec::new();
     for p in storage.iter().take(count as usize) {
-        let name = p.logger_name();
+        let Some(name) = p.logger_name() else {
+            continue;
+        };
         let Some(pid) = name
             .strip_prefix(SESSION_PREFIX)
             .and_then(|s| s.parse::<u32>().ok())
         else {
             continue;
         };
-        if pid != std::process::id() && !is_ours_alive(pid) {
-            let rc = stop_by_name(&name);
-            if rc == ERROR_SUCCESS || rc == ERROR_WMI_INSTANCE_NOT_FOUND {
-                stopped.push(name);
-            }
+        let value = unsafe { p.header.Wnode.Anonymous1.HistoricalContext };
+        if pid <= 4 || name != format!("{SESSION_PREFIX}{pid}")
+            || !guid_eq(&p.header.Wnode.Guid, &session_guid(pid))
+            || p.header.LogFileMode != EVENT_TRACE_REAL_TIME_MODE
+            || matches!(value, 0 | STARTING | STOPPING)
+            || snap.iter().any(|e| e.pid == pid)
+            // Only a definitive 'no such PID' after enumeration permits cleanup.
+            || recheck(pid) != Err(ERROR_INVALID_PARAMETER)
+        {
+            continue;
+        }
+        match control(
+            CONTROLTRACE_HANDLE { Value: value },
+            EVENT_TRACE_CONTROL_STOP,
+        ) {
+            Ok(_) => stopped.push(name),
+            Err(ERROR_WMI_INSTANCE_NOT_FOUND) => {}
+            Err(code) => crate::note(format!("warning: STOP {name} failed (error {code})")),
         }
     }
     stopped
@@ -420,16 +476,72 @@ pub struct Consumer {
     pub dns: Arc<Dns>,
 }
 
+struct TraceExit {
+    status: u32,
+    requested: bool,
+}
+
 pub struct ConsumerThread {
     handle: PROCESSTRACE_HANDLE,
-    join: Option<JoinHandle<u32>>,
+    join: JoinHandle<TraceExit>,
     _ctx: Arc<Consumer>,
 }
 
+fn close_trace(handle: PROCESSTRACE_HANDLE) -> Result<(), String> {
+    match unsafe { CloseTrace(handle) } {
+        // PENDING transfers completion to ProcessTrace; it is not permission to detach.
+        ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING => Ok(()),
+        code => Err(format!("CloseTrace failed (error {code})")),
+    }
+}
+
 impl ConsumerThread {
-    pub fn close(mut self) -> Option<u32> {
-        unsafe { CloseTrace(self.handle) };
-        self.join.take().and_then(|j| j.join().ok())
+    fn after_open(
+        handle: PROCESSTRACE_HANDLE,
+        ctx: Arc<Consumer>,
+        join: std::io::Result<JoinHandle<TraceExit>>,
+    ) -> Result<Self, String> {
+        match join {
+            Ok(join) => Ok(Self {
+                handle,
+                join,
+                _ctx: ctx,
+            }),
+            Err(e) => {
+                let mut error = format!("cannot spawn ETW consumer: {e}");
+                if let Err(close) = close_trace(handle) {
+                    error.push_str("; ");
+                    error.push_str(&close);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn close(self) -> Result<(), String> {
+        let close = close_trace(self.handle);
+        if let Err(e) = &close {
+            // If STOP also failed there may be no wakeup. Make this observable
+            // before joining; a close error is not permission to abandon the worker.
+            if ACTIVE_SESSION.load(Ordering::SeqCst) != 0 && !self.join.is_finished() {
+                crate::note(format!("STOP unconfirmed; {e}; waiting for ProcessTrace"));
+            }
+        }
+        let worker = match self.join.join() {
+            Err(_) => Err("ETW consumer panicked".into()),
+            Ok(TraceExit {
+                status,
+                requested: false,
+            }) => Err(format!(
+                "ProcessTrace returned unexpectedly (status {status})"
+            )),
+            Ok(TraceExit {
+                status: ERROR_SUCCESS | ERROR_CANCELLED,
+                ..
+            }) => Ok(()),
+            Ok(exit) => Err(format!("ProcessTrace failed (status {})", exit.status)),
+        };
+        crate::combine(close, worker)
     }
 }
 
@@ -453,7 +565,7 @@ pub fn enable_providers(s: &EtwSession, bytes: bool) -> Result<(), (String, u32)
     Ok(())
 }
 
-pub fn start_consumer(session: &EtwSession, ctx: Arc<Consumer>) -> Result<ConsumerThread, u32> {
+pub fn start_consumer(session: &EtwSession, ctx: Arc<Consumer>) -> Result<ConsumerThread, String> {
     let mut name_w = wide(session.name());
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = name_w.as_mut_ptr();
@@ -463,24 +575,38 @@ pub fn start_consumer(session: &EtwSession, ctx: Arc<Consumer>) -> Result<Consum
     logfile.Context = Arc::as_ptr(&ctx) as *mut _;
     let handle = unsafe { OpenTraceW(&mut logfile) };
     if handle.Value == INVALID_PROCESSTRACE_HANDLE {
-        return Err(crate::win::last_error());
+        return Err(format!(
+            "OpenTrace failed (error {})",
+            crate::win::last_error()
+        ));
     }
     let h = handle.Value;
-    let join = std::thread::Builder::new()
+    let join = spawn_trace(&ctx, move || {
+        // A consumer starved by the UI or other busy threads is the other way to lose
+        // real-time buffers; the callback itself only holds the engine lock briefly.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        let handles = [PROCESSTRACE_HANDLE { Value: h }];
+        unsafe { ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null()) }
+    });
+    ConsumerThread::after_open(handle, ctx, join)
+}
+
+fn spawn_trace(
+    ctx: &Arc<Consumer>,
+    run: impl FnOnce() -> u32 + Send + 'static,
+) -> std::io::Result<JoinHandle<TraceExit>> {
+    // OpenTraceW borrowed precisely this allocation. Controller lifetime (including
+    // CloseTrace returning CLOSE_PENDING) is not a barrier to callback delivery.
+    let ctx = Arc::clone(ctx);
+    std::thread::Builder::new()
         .name("etw-consumer".into())
         .spawn(move || {
-            // A consumer starved by the UI or other busy threads is the other way to lose
-            // real-time buffers; the callback itself only holds the engine lock briefly.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            let handles = [PROCESSTRACE_HANDLE { Value: h }];
-            unsafe { ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null()) }
+            let _notify = console::StopOnExit;
+            let status = run();
+            let requested = console::stop_requested();
+            drop(ctx);
+            TraceExit { status, requested }
         })
-        .map_err(|_| 0u32)?;
-    Ok(ConsumerThread {
-        handle,
-        join: Some(join),
-        _ctx: ctx,
-    })
 }
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
@@ -488,7 +614,18 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
 }
 
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
-    let rec = &*rec;
+    if console::capture_failed() {
+        return;
+    }
+    #[cfg(panic = "unwind")]
+    if std::panic::catch_unwind(|| dispatch(&*rec)).is_err() {
+        console::fail_capture();
+    }
+    #[cfg(panic = "abort")]
+    dispatch(&*rec);
+}
+
+unsafe fn dispatch(rec: &EVENT_RECORD) {
     if rec.UserContext.is_null() {
         return;
     }
@@ -513,15 +650,19 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     } else if guid_eq(&hdr.ProviderId, &KERNEL_PROCESS) {
         match id {
             1 => {
-                let (Some(pid), Some(ct)) =
-                    (tdh_u32(rec, w("ProcessID")), tdh_u64(rec, w("CreateTime")))
-                else {
+                let (Some(pid), Some(ct)) = (
+                    tdh_u32(rec, w!("ProcessID")),
+                    tdh_u64(rec, w!("CreateTime")),
+                ) else {
                     return;
                 };
-                let ppid = tdh_u32(rec, w("ParentProcessID")).unwrap_or(0);
-                let session_id = tdh_u32(rec, w("SessionID")).unwrap_or(0);
-                let nt = tdh_wstr(rec, w("ImageName")).unwrap_or_default();
+                let ppid = tdh_u32(rec, w!("ParentProcessID")).unwrap_or(0);
+                let session_id = tdh_u32(rec, w!("SessionID")).unwrap_or(0);
+                let nt = tdh_wstr(rec, w!("ImageName")).unwrap_or_default();
                 let path = normalize_nt_path(&nt);
+                if console::capture_failed() {
+                    return;
+                }
                 let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
                 ctx.engine.on_process_start(Seed {
                     pid,
@@ -535,26 +676,29 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
                 });
             }
             2 => {
-                let Some(pid) = tdh_u32(rec, w("ProcessID")) else {
+                let Some(pid) = tdh_u32(rec, w!("ProcessID")) else {
                     return;
                 };
-                let ct = tdh_u64(rec, w("CreateTime")).unwrap_or(0);
-                let name = tdh_astr(rec, w("ImageName")).unwrap_or_default();
+                let ct = tdh_u64(rec, w!("CreateTime")).unwrap_or(0);
+                let name = tdh_astr(rec, w!("ImageName")).unwrap_or_default();
                 ctx.engine.on_process_stop(pid, ct, ts, &name);
             }
             _ => {}
         }
     } else if guid_eq(&hdr.ProviderId, &DNS_CLIENT) && id == 3008 {
         let (Some(name), Some(results)) = (
-            tdh_wstr(rec, w("QueryName")),
-            tdh_wstr(rec, w("QueryResults")),
+            tdh_wstr(rec, w!("QueryName")),
+            tdh_wstr(rec, w!("QueryResults")),
         ) else {
             return;
         };
-        let status = tdh_u32(rec, w("QueryStatus")).unwrap_or(0);
+        let status = tdh_u32(rec, w!("QueryStatus")).unwrap_or(0);
         let addrs: Vec<IpAddr> = parse_query_results(&results);
         if !addrs.is_empty() {
             ctx.dns.observe_answer(hdr.ProcessId, &name, &addrs);
+            if console::capture_failed() {
+                return;
+            }
         }
         ctx.engine.on_dns(
             hdr.ProcessId,
@@ -571,17 +715,6 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
 // ---------------------------------------------------------------------------------------
 // TDH property access (low-rate events only)
 // ---------------------------------------------------------------------------------------
-
-/// Interned, NUL-terminated UTF-16 property names.
-fn w(name: &'static str) -> PCWSTR {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static NAMES: OnceLock<Mutex<HashMap<&'static str, &'static [u16]>>> = OnceLock::new();
-    let mut m = NAMES.get_or_init(Default::default).lock().unwrap();
-    m.entry(name)
-        .or_insert_with(|| Box::leak(wide(name).into_boxed_slice()))
-        .as_ptr()
-}
 
 unsafe fn tdh_raw(rec: &EVENT_RECORD, name: PCWSTR) -> Option<Vec<u8>> {
     let desc = PROPERTY_DATA_DESCRIPTOR {

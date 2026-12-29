@@ -458,6 +458,10 @@ impl State {
             .then(|| self.procs.lookup(ev.pid, ev.ts))
             .flatten();
         if let Some(f) = self.flows.get(&ev.key) {
+            let tail = owner.is_none()
+                && ev.pid == f.proc.pid
+                && !matches!(ev.op, NetOp::Connect | NetOp::Accept | NetOp::Reconnect)
+                && self.procs.is_tail(&f.proc, ev.ts);
             let owner_changed = ev.pid != 0
                 && (ev.pid != f.proc.pid
                     || match owner.as_deref() {
@@ -465,7 +469,9 @@ impl State {
                         // The previous generation is no longer eligible, but the
                         // successor's ProcessStart may not have arrived yet.
                         None => {
-                            !f.proc.placeholder && f.proc.exit_time().is_some_and(|t| ev.ts > t)
+                            !tail
+                                && !f.proc.placeholder
+                                && f.proc.exit_time().is_some_and(|t| ev.ts >= t)
                         }
                     });
             if owner_changed {
@@ -478,7 +484,7 @@ impl State {
             } else if (ev.ts < f.first_seen
                 && (ev.pid == 0 || (ev.op == NetOp::Disconnect && f.source == Source::Etw)))
                 || (ev.pid != 0
-                    && ((owner.is_none() && !self.same_generation(f, None))
+                    && ((owner.is_none() && !tail && !self.same_generation(f, None))
                         || (ev.op == NetOp::Disconnect && ev.ts < f.proc.create_time)))
             {
                 return NetOutcome::Applied;
@@ -1369,6 +1375,105 @@ mod tests {
             attribution: Attribution::Exact,
             exit_time: None,
         });
+    }
+
+    #[test]
+    fn new_etw_and_dns_bindings_require_a_containing_lifetime() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let t = 4 * S;
+        let m = TICKS_PER_MS;
+        let pid = 300;
+        start(&e, pid, 3 * S);
+        e.on_process_stop(pid, 3 * S, t + m, "a.exe");
+        start(&e, pid, t + 5 * m);
+        for (port, ts, owner) in [
+            (51511, t, Some(3 * S)),
+            (51512, t + m, None),
+            (51513, t + 2 * m, None),
+            (51514, t + 5 * m, Some(t + 5 * m)),
+        ] {
+            e.on_net(ev(pid, NetOp::Connect, key("192.0.2.1:443", port), 0, ts));
+            e.on_dns(
+                pid,
+                ts,
+                DnsAnswer {
+                    query: "example.org".into(),
+                    status: 0,
+                    addrs: vec![],
+                },
+            );
+            let records = drain(&rx);
+            assert_eq!(records.len(), if owner.is_some() { 2 } else { 0 });
+            for r in records {
+                assert_eq!(
+                    (Some(r.proc.create_time), r.attribution),
+                    (owner, Attribution::Exact)
+                );
+            }
+        }
+        assert_eq!(e.state.lock().unwrap().pending_events, 2);
+    }
+
+    #[test]
+    fn replay_does_not_bind_to_a_future_start_or_an_exited_owner() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let pid = u32::MAX;
+        let t = 4 * S;
+        start(&e, pid, S);
+        e.on_process_stop(pid, S, t - 100 * TICKS_PER_MS, "old.exe");
+        e.on_net(ev(pid, NetOp::Connect, key("192.0.2.1:443", 51515), 0, t));
+        assert!(drain(&rx).is_empty());
+        start(&e, pid, t + 1);
+        assert!(drain(&rx).is_empty());
+        e.tick(t + PENDING_WAIT);
+        let records = drain(&rx);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].proc.placeholder);
+    }
+
+    #[test]
+    fn new_poll_row_uses_sample_time_not_a_later_snapshot() {
+        let (e, rx) = engine(Filter::default());
+        let t = 4 * S;
+        let pid = u32::MAX;
+        e.on_process_snapshot(
+            &[SnapEntry {
+                pid,
+                ppid: 0,
+                create_time: t + 1,
+                session_id: 1,
+                name: "future.exe".into(),
+            }],
+            t + 2,
+        );
+        e.on_poll(
+            &[row(
+                key("192.0.2.1:443", 51516),
+                ConnState::Established,
+                pid,
+            )],
+            &[],
+            t,
+        );
+        let records = drain(&rx);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].proc.placeholder);
+    }
+
+    #[test]
+    fn only_a_bound_flow_can_receive_a_tail_after_stop() {
+        let (e, rx) = engine_with(Filter::default(), true);
+        let k = key("192.0.2.1:443", 51517);
+        e.on_net(ev(100, NetOp::Connect, k, 0, 3 * S));
+        e.on_process_stop(100, S, 4 * S, "a.exe");
+        e.on_net(ev(100, NetOp::Send, k, 37, 4 * S));
+        e.on_net(ev(100, NetOp::Disconnect, k, 0, 4 * S + 1));
+        e.on_net(ev(100, NetOp::Connect, k, 0, 4 * S + 2));
+        let records = drain(&rx);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].reason, Some(CloseReason::Disconnect));
+        assert_eq!(records[1].bytes_sent, 37);
+        assert_eq!(e.state.lock().unwrap().pending_events, 1);
     }
 
     #[test]

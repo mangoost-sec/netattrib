@@ -18,6 +18,7 @@ use windows_sys::Win32::Networking::WinSock::{
     GetNameInfoW, WSAStartup, NI_NAMEREQD, SOCKADDR, WSADATA,
 };
 
+use crate::console::capture_lock;
 use crate::model::skip_rdns;
 use crate::util::from_wide;
 
@@ -106,7 +107,9 @@ impl Dns {
         }
         let name: Arc<str> = Arc::from(name.trim_end_matches('.').to_lowercase());
         let expires = Instant::now() + PASSIVE_TTL;
-        let mut map = self.passive.lock().unwrap();
+        let Some(mut map) = capture_lock(self.passive.lock()) else {
+            return;
+        };
         for ip in addrs {
             let e = map.entry(*ip).or_insert_with(|| PassiveEntry {
                 names: Vec::new(),
@@ -128,7 +131,7 @@ impl Dns {
     pub fn lookup(&self, ip: IpAddr, pid: u32) -> Option<(Arc<str>, DomainSource)> {
         let now = Instant::now();
         {
-            let map = self.passive.lock().unwrap();
+            let map = capture_lock(self.passive.lock())?;
             if let Some(e) = map.get(&ip).filter(|e| e.expires > now) {
                 let hit = e
                     .names
@@ -141,7 +144,7 @@ impl Dns {
             }
         }
         {
-            let map = self.ptr.lock().unwrap();
+            let map = capture_lock(self.ptr.lock())?;
             if let Some(e) = map.get(&ip).filter(|e| e.expires > now) {
                 return e.name.clone().map(|n| (n, DomainSource::Ptr));
             }
@@ -152,7 +155,7 @@ impl Dns {
 
     /// True while a PTR lookup for `ip` is queued or running.
     pub fn in_flight(&self, ip: &IpAddr) -> bool {
-        self.inflight.lock().unwrap().contains(ip)
+        capture_lock(self.inflight.lock()).is_some_and(|set| set.contains(ip))
     }
 
     /// Schedules a PTR lookup unless cached, in flight, or not worth resolving.
@@ -161,23 +164,24 @@ impl Dns {
         if skip_rdns(&ip) {
             return;
         }
-        if self
-            .ptr
-            .lock()
-            .unwrap()
-            .get(&ip)
-            .is_some_and(|e| e.expires > Instant::now())
         {
-            return;
+            let Some(map) = capture_lock(self.ptr.lock()) else {
+                return;
+            };
+            if map.get(&ip).is_some_and(|e| e.expires > Instant::now()) {
+                return;
+            }
         }
-        if !self.inflight.lock().unwrap().insert(ip) {
+        if !capture_lock(self.inflight.lock()).is_some_and(|mut set| set.insert(ip)) {
             return;
         }
         match q.try_send(ip) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 // Queue saturated: drop and retry on a later sighting rather than block.
-                self.inflight.lock().unwrap().remove(&ip);
+                if let Some(mut set) = capture_lock(self.inflight.lock()) {
+                    set.remove(&ip);
+                }
                 self.stats.ptr_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -189,7 +193,9 @@ impl Dns {
         } else {
             PTR_NEGATIVE_TTL
         };
-        let mut map = self.ptr.lock().unwrap();
+        let Some(mut map) = capture_lock(self.ptr.lock()) else {
+            return;
+        };
         map.insert(
             ip,
             PtrEntry {
@@ -201,7 +207,9 @@ impl Dns {
             evict(&mut map, |e| e.expires);
         }
         drop(map);
-        self.inflight.lock().unwrap().remove(&ip);
+        if let Some(mut set) = capture_lock(self.inflight.lock()) {
+            set.remove(&ip);
+        }
     }
 }
 
@@ -329,5 +337,17 @@ mod tests {
         winsock_init();
         // Loopback always reverse-resolves to the local host name; just ensure no crash.
         let _ = reverse_lookup("127.0.0.1".parse().unwrap());
+    }
+
+    #[test]
+    fn poisoned_callback_cache_fails_capture_without_panicking() {
+        let _guard = crate::console::test_lock();
+        let dns = Dns::new(false, 0);
+        let _ = std::panic::catch_unwind(|| {
+            let _lock = dns.passive.lock().unwrap();
+            panic!("poison");
+        });
+        dns.observe_answer(42, "example.org", &["192.0.2.1".parse().unwrap()]);
+        assert!(crate::console::stop_requested() && crate::console::capture_failed());
     }
 }

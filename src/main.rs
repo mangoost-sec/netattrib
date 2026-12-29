@@ -209,7 +209,7 @@ fn open_append(p: &PathBuf) -> std::io::Result<Box<dyn Write + Send>> {
 }
 
 fn note(msg: impl AsRef<str>) {
-    eprintln!("netattrib: {}", msg.as_ref());
+    let _ = writeln!(std::io::stderr(), "netattrib: {}", msg.as_ref());
 }
 
 fn main() -> ExitCode {
@@ -228,6 +228,89 @@ fn main() -> ExitCode {
                 gui::error_box(&format!("netattrib: {}", e));
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Preserve both the triggering error and any failures encountered shutting down.
+fn combine(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Own each resource as it is acquired, including during partial startup.
+struct Capture {
+    session: Option<Arc<EtwSession>>,
+    consumer: Option<etw::ConsumerThread>,
+    poller: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl Capture {
+    fn start_workers(
+        &mut self,
+        engine: Arc<Engine>,
+        enricher: &Enricher,
+        poll_ms: u64,
+        inspect_binds: bool,
+    ) -> Result<(), String> {
+        if let Some(session) = &self.session {
+            let ctx = Arc::new(etw::Consumer {
+                engine: engine.clone(),
+                dns: enricher.dns.clone(),
+            });
+            self.consumer = Some(etw::start_consumer(session, ctx)?);
+        }
+        let session = self.session.clone();
+        let services = enricher.services.clone();
+        self.poller = Some(
+            std::thread::Builder::new()
+                .name("poller".into())
+                .spawn(move || {
+                    let _notify = console::StopOnExit;
+                    poll_loop(engine, services, session, poll_ms, inspect_binds)
+                })
+                .map_err(|e| format!("cannot spawn poller: {e}"))?,
+        );
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        console::request_stop();
+        let mut result = Ok(());
+        if let Some(poller) = self.poller.take() {
+            result = poller
+                .join()
+                .unwrap_or_else(|_| Err("poller panicked".into()));
+        }
+        if let Some(session) = self.session.take() {
+            if let Err(code) = session.stop() {
+                result = combine(
+                    result,
+                    Err(format!("ControlTrace STOP failed (error {code})")),
+                );
+            }
+        }
+        if let Some(consumer) = self.consumer.take() {
+            result = combine(result, consumer.close());
+        }
+        if console::capture_failed() {
+            result = combine(result, Err("capture callback or cache failed".into()));
+        }
+        result
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Explicit shutdown normally returns errors to run(). Still stop and join
+        // on early propagation (e.g. snapshot/sink failure) or unwinding.
+        if self.session.is_some() || self.poller.is_some() || self.consumer.is_some() {
+            if let Err(e) = self.shutdown() {
+                note(e);
+            }
         }
     }
 }
@@ -252,18 +335,27 @@ fn run(cli: Cli) -> Result<(), String> {
         let default = std::panic::take_hook();
         Box::new(move |info| {
             etw::emergency_stop();
-            if console::TUI_ACTIVE.load(Ordering::SeqCst) {
-                eprint!("{}", console::LEAVE_TUI);
-            }
+            console::restore_tui();
             default(info);
             // The release build aborts right after this; a GUI started from Explorer has no
             // console to show why.
             if gui {
-                gui::error_box(&format!("netattrib stopped unexpectedly:\n{}", info));
+                use windows_sys::core::w;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONERROR, MB_OK,
+                };
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        w!("netattrib stopped unexpectedly."),
+                        w!("netattrib"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
             }
         })
     });
-    console::install_ctrl_handler();
+    console::install_ctrl_handler(gui)?;
 
     let elevated = win::is_elevated();
     let debug_priv = elevated && win::enable_debug_privilege();
@@ -284,12 +376,7 @@ fn run(cli: Cli) -> Result<(), String> {
         etw_reason = EtwUnavailable::Disabled;
         None
     } else {
-        let snap_for_cleanup = process::query::snapshot().unwrap_or_default();
-        let stale = etw::cleanup_stale_sessions(|pid| {
-            snap_for_cleanup
-                .iter()
-                .any(|e| e.pid == pid && e.name.eq_ignore_ascii_case("netattrib.exe"))
-        });
+        let stale = etw::cleanup_stale_sessions();
         if !stale.is_empty() {
             note(format!(
                 "stopped {} stale ETW session(s): {}",
@@ -298,14 +385,23 @@ fn run(cli: Cli) -> Result<(), String> {
             ));
         }
         let name = format!("{}{}", etw::SESSION_PREFIX, std::process::id());
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_CANCELLED};
         match EtwSession::start(&name) {
             Ok(s) => match etw::enable_providers(&s, !cli.no_bytes) {
                 Ok(()) => Some(Arc::new(s)),
                 Err((prov, e)) => {
+                    s.stop().map_err(|code| format!("{prov} enable failed (error {e}); ControlTrace STOP failed (error {code})"))?;
                     etw_reason = EtwUnavailable::Provider(prov, e);
                     None
                 }
             },
+            Err(ERROR_CANCELLED) if console::stop_requested() => return Ok(()),
+            Err(code) if console::stop_requested() => {
+                return Err(format!("ETW startup or STOP failed (error {code})"));
+            }
+            Err(ERROR_ALREADY_EXISTS) => {
+                return Err(format!("ETW session {name} already exists; left untouched"));
+            }
             Err(5) => {
                 etw_reason = EtwUnavailable::AccessDenied;
                 None
@@ -317,6 +413,11 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     };
     let etw_on = session.is_some();
+    let mut capture = Capture {
+        session,
+        consumer: None,
+        poller: None,
+    };
     // With ETW, table polls only reconcile TCP states and closes ETW may not report, so a
     // slow cadence suffices; polling-only mode needs it fast to catch short connections.
     let poll_ms = cli.poll_ms.unwrap_or(if etw_on { 5000 } else { 250 });
@@ -421,38 +522,19 @@ fn run(cli: Cli) -> Result<(), String> {
         ));
     }
 
-    let consumer = match &session {
-        Some(s) => {
-            let ctx = Arc::new(etw::Consumer {
-                engine: engine.clone(),
-                dns: dns.clone(),
-            });
-            Some(
-                etw::start_consumer(s, ctx)
-                    .map_err(|e| format!("OpenTrace failed (error {})", e))?,
-            )
-        }
-        None => None,
-    };
-
-    let poller = {
-        let (engine, services, session) = (engine.clone(), services.clone(), session.clone());
-        std::thread::Builder::new()
-            .name("poller".into())
-            .spawn(move || poll_loop(engine, services, session, poll_ms, cli.listening || gui))
-            .map_err(|e| e.to_string())?
-    };
-
+    let startup = capture.start_workers(engine.clone(), &enricher, poll_ms, cli.listening || gui);
     let deadline = cli
         .duration
         .map(|s| Instant::now() + Duration::from_secs(s));
     let timed_out = || deadline.is_some_and(|d| Instant::now() >= d);
     let sort: SortKey = cli.sort.into();
     let mut csv_header = true;
-    // A window failure must still go through the orderly shutdown below.
-    let mut gui_result = Ok(());
-
-    if let Some(feed) = &gui_feed {
+    // Defer all producer/UI/export errors until producers and sinks are drained.
+    let result = if let Err(error) = startup {
+        Err(error)
+    } else if console::stop_requested() {
+        Ok(())
+    } else if let Some(feed) = &gui_feed {
         let info = gui::Info {
             etw: etw_on,
             tcp_bytes: etw_on && !cli.no_bytes,
@@ -463,7 +545,7 @@ fn run(cli: Cli) -> Result<(), String> {
             poll_ms,
             filter: filter_desc.clone(),
         };
-        gui_result = gui::run(engine.clone(), enricher.clone(), feed, info);
+        gui::run(engine.clone(), enricher.clone(), feed, info)
     } else if tui {
         run_tui(
             &engine,
@@ -475,6 +557,7 @@ fn run(cli: Cli) -> Result<(), String> {
             color,
             &timed_out,
         );
+        Ok(())
     } else if cli.group {
         run_group_export(
             &engine,
@@ -485,22 +568,16 @@ fn run(cli: Cli) -> Result<(), String> {
             cli.interval,
             &timed_out,
             &mut csv_header,
-        )?;
+        )
     } else {
         while !console::stop_requested() && !timed_out() {
             std::thread::sleep(Duration::from_millis(100));
         }
-    }
+        Ok(())
+    };
 
     // ---- orderly shutdown -------------------------------------------------------------
-    console::request_stop();
-    let _ = poller.join();
-    if let Some(s) = &session {
-        s.stop();
-    }
-    if let Some(c) = consumer {
-        c.close();
-    }
+    let result = combine(result, capture.shutdown());
     let now = util::now();
     engine.tick(now);
 
@@ -515,35 +592,38 @@ fn run(cli: Cli) -> Result<(), String> {
     let final_snap = engine.snapshot(&summary_opts);
     engine.shutdown(now);
 
-    if let Some(p) = &cli.summary {
-        let mut w = open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?;
-        let mut s = String::new();
-        for row in &final_snap.rows {
-            s.clear();
-            output::json_aggregate(&mut s, "summary", now, row, &enricher);
-            s.push('\n');
-            let _ = w.write_all(s.as_bytes());
-        }
-        let _ = w.flush();
-    }
-    if cli.group {
-        match format {
-            Format::Table => {
-                let w = console::size().map(|(w, _)| w).unwrap_or(160);
-                print!("{}", output::top::render_summary(&final_snap, &enricher, w));
+    let summary_result = (|| {
+        if let Some(p) = &cli.summary {
+            let mut w = open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?;
+            let mut s = String::new();
+            for row in &final_snap.rows {
+                s.clear();
+                output::json_aggregate(&mut s, "summary", now, row, &enricher);
+                s.push('\n');
+                let _ = w.write_all(s.as_bytes());
             }
-            _ => emit_aggregates(
-                &final_snap,
-                "summary",
-                now,
-                format,
-                cli.output.as_ref(),
-                &enricher,
-                &mut csv_header,
-            )?,
+            let _ = w.flush();
         }
-    }
+        if cli.group && result.is_ok() {
+            match format {
+                Format::Table => {
+                    let w = console::size().map(|(w, _)| w).unwrap_or(160);
+                    print!("{}", output::top::render_summary(&final_snap, &enricher, w));
+                }
+                _ => emit_aggregates(
+                    &final_snap,
+                    "summary",
+                    now,
+                    format,
+                    cli.output.as_ref(),
+                    &enricher,
+                    &mut csv_header,
+                )?,
+            }
+        }
 
+        Ok(())
+    })();
     let c = &engine.counters;
     let (events, lost, dropped, emitted, unattributed) = (
         c.etw_events.load(Ordering::Relaxed),
@@ -563,6 +643,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // The enrichment worker exits once the engine (and its sender) is gone; never block
     // shutdown on an in-progress hash of a large binary.
     drop(enrich_join);
+    combine(result, summary_result)?;
     note(format!(
         "done: {} ETW events, {} lost in kernel, {} records written, {} dropped (slow sink), {} unattributed",
         events,
@@ -571,7 +652,7 @@ fn run(cli: Cli) -> Result<(), String> {
         dropped,
         unattributed,
     ));
-    gui_result
+    Ok(())
 }
 
 fn poll_loop(
@@ -580,7 +661,7 @@ fn poll_loop(
     session: Option<Arc<EtwSession>>,
     poll_ms: u64,
     inspect_binds: bool,
-) {
+) -> Result<(), String> {
     /// While ETW reports kernel-side losses, polling tightens to this interval for
     /// `DEGRADED_HOLD` so the tables cover for the events that were dropped.
     const DEGRADED_POLL_MS: u64 = 1000;
@@ -600,7 +681,8 @@ fn poll_loop(
         if let Some(s) = &session {
             // Push buffered events to the consumer before reading the tables, so sockets the
             // tables report are, as far as possible, already known from ETW.
-            s.flush();
+            s.flush()
+                .map_err(|code| format!("ControlTrace FLUSH failed (error {code})"))?;
         }
         let t1 = util::now();
         let tcp_ok = iph.tcp(&mut tcp);
@@ -673,6 +755,7 @@ fn poll_loop(
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

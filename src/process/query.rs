@@ -107,38 +107,60 @@ impl Snapshotter {
                 self.buf.resize((needed as usize * 5 / 4) / 8 + 1, 0);
                 continue;
             }
-            if st < 0 {
+            if st != 0 {
                 return Err(std::io::Error::other(format!(
                     "NtQuerySystemInformation: 0x{:08X}",
                     st as u32
                 )));
             }
-            break;
+            return parse_snapshot(&self.buf, needed as usize);
         }
-        Ok(parse_snapshot(&self.buf))
     }
 }
 
-fn parse_snapshot(buf: &[u64]) -> Vec<SnapEntry> {
+// Do not mistake leftover capacity (including records from a prior poll) for
+// a complete ownership snapshot when deciding whether to stop stale sessions.
+fn parse_snapshot(buf: &[u64], used: usize) -> std::io::Result<Vec<SnapEntry>> {
+    let incomplete = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete process snapshot",
+        )
+    };
+    if used > std::mem::size_of_val(buf) {
+        return Err(incomplete());
+    }
+    let header = std::mem::size_of::<SystemProcessInfo>();
     let base = buf.as_ptr() as *const u8;
     let mut out = Vec::with_capacity(512);
     let mut off = 0usize;
     loop {
+        if used.saturating_sub(off) < header
+            || !off.is_multiple_of(std::mem::align_of::<SystemProcessInfo>())
+        {
+            return Err(incomplete());
+        }
         let info = unsafe { &*(base.add(off) as *const SystemProcessInfo) };
         let pid = info.unique_process_id as u32;
-        let name = if info.image_name.buffer.is_null() || info.image_name.length == 0 {
+        let name = if info.image_name.length == 0 {
             if pid == 0 {
                 "System Idle Process".to_string()
             } else {
                 String::new()
             }
         } else {
-            let s = unsafe {
-                std::slice::from_raw_parts(
-                    info.image_name.buffer,
-                    info.image_name.length as usize / 2,
-                )
-            };
+            let bytes = info.image_name.length as usize;
+            let start = (info.image_name.buffer as usize)
+                .checked_sub(base as usize)
+                .ok_or_else(incomplete)?;
+            if info.image_name.length > info.image_name.maximum_length
+                || !bytes.is_multiple_of(2)
+                || !start.is_multiple_of(2)
+                || used.saturating_sub(start) < bytes
+            {
+                return Err(incomplete());
+            }
+            let s = unsafe { std::slice::from_raw_parts(base.add(start).cast::<u16>(), bytes / 2) };
             String::from_utf16_lossy(s)
         };
         out.push(SnapEntry {
@@ -151,9 +173,13 @@ fn parse_snapshot(buf: &[u64]) -> Vec<SnapEntry> {
         if info.next_entry_offset == 0 {
             break;
         }
-        off += info.next_entry_offset as usize;
+        let next = info.next_entry_offset as usize;
+        if next < header {
+            return Err(incomplete());
+        }
+        off = off.checked_add(next).ok_or_else(incomplete)?;
     }
-    out
+    Ok(out)
 }
 
 pub fn open_limited(pid: u32) -> Option<Handle> {
@@ -345,7 +371,10 @@ fn map_device(nt: &str, map: &DeviceMap) -> Option<String> {
     let lc = nt.to_lowercase();
     for (dev, drive) in &map.entries {
         if lc.starts_with(dev.as_str()) && lc.as_bytes().get(dev.len()) == Some(&b'\\') {
-            return Some(format!("{}{}", drive, &nt[dev.len()..]));
+            // Lowercasing may change UTF-8 length (e.g. K -> k). Separators are
+            // invariant; take the matching component boundary from the original.
+            let (end, _) = nt.match_indices('\\').nth(dev.matches('\\').count())?;
+            return Some(format!("{}{}", drive, nt.get(end..)?));
         }
     }
     None
@@ -356,28 +385,35 @@ pub fn normalize_nt_path(nt: &str) -> String {
     if let Some(rest) = nt.strip_prefix("\\??\\") {
         return rest.to_string();
     }
-    let lc = nt.to_lowercase();
-    if lc.starts_with("\\systemroot\\") {
+    let starts = |prefix: &str| {
+        nt.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    };
+    if starts("\\systemroot\\") {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         return format!("{}{}", root, &nt["\\SystemRoot".len()..]);
     }
-    if lc.starts_with("\\device\\mup\\") {
+    if starts("\\device\\mup\\") {
         return format!("\\\\{}", &nt["\\Device\\Mup\\".len()..]);
     }
-    if !lc.starts_with("\\device\\") {
+    if !starts("\\device\\") {
         return nt.to_string();
     }
-    if let Some(p) = map_device(nt, &device_map().read().unwrap()) {
-        return p;
-    }
-    {
-        let mut m = device_map().write().unwrap();
-        if m.loaded.elapsed() > Duration::from_secs(30) {
-            *m = load_device_map();
-        }
+    if let Some(m) = crate::console::capture_lock(device_map().read()) {
         if let Some(p) = map_device(nt, &m) {
             return p;
         }
+    } else {
+        return String::new();
+    }
+    let Some(mut m) = crate::console::capture_lock(device_map().write()) else {
+        return String::new();
+    };
+    if m.loaded.elapsed() > Duration::from_secs(30) {
+        *m = load_device_map();
+    }
+    if let Some(p) = map_device(nt, &m) {
+        return p;
     }
     nt.to_string()
 }
@@ -385,6 +421,17 @@ pub fn normalize_nt_path(nt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_process_list_is_not_a_complete_ownership_snapshot() {
+        let mut buf = [0u64; 32];
+        let header = std::mem::size_of::<SystemProcessInfo>();
+        assert!(parse_snapshot(&buf, header - 1).is_err());
+        buf[0] = header as u64; // a second record is declared, but was not returned
+        assert!(parse_snapshot(&buf, header).is_err());
+        buf[0] = 1;
+        assert!(parse_snapshot(&buf, 2 * header).is_err());
+    }
 
     #[test]
     fn snapshot_contains_self() {
@@ -417,6 +464,18 @@ mod tests {
         let u = token_user(&h, &mut cache).expect("own token readable");
         assert!(u.sid.starts_with("S-1-"));
         assert!(u.account.is_some());
+    }
+
+    #[test]
+    fn device_prefix_uses_original_component_boundaries() {
+        let map = DeviceMap {
+            entries: vec![(r"\Device\TestK".to_lowercase(), "X:".into())],
+            loaded: Instant::now(),
+        };
+        for path in [r"\Device\TestK\A.exe", r"\Device\TestK\A.exe"] {
+            assert_eq!(map_device(path, &map).as_deref(), Some(r"X:\A.exe"));
+        }
+        assert_eq!(map_device(r"\Device\TestK2\A.exe", &map), None);
     }
 
     #[test]

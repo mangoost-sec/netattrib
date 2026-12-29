@@ -18,7 +18,17 @@ impl Sha256Provider {
         (st >= 0).then_some(Sha256Provider(h))
     }
 
-    pub fn hash_reader(&self, mut r: impl Read) -> std::io::Result<String> {
+    pub fn hash_reader(&self, r: impl Read) -> std::io::Result<String> {
+        self.hash_reader_with(r, |hh, data| unsafe {
+            BCryptHashData(hh, data.as_ptr(), data.len() as u32, 0)
+        })
+    }
+
+    fn hash_reader_with(
+        &self,
+        mut r: impl Read,
+        mut update: impl FnMut(BCRYPT_HASH_HANDLE, &[u8]) -> i32,
+    ) -> std::io::Result<String> {
         let mut hh: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
         let st = unsafe {
             BCryptCreateHash(
@@ -50,7 +60,11 @@ impl Sha256Provider {
             if n == 0 {
                 break;
             }
-            let st = unsafe { BCryptHashData(hh, buf.as_ptr(), n as u32, 0) };
+            // A safe Read implementation can report more than it was given.
+            let data = buf.get(..n).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "read exceeded hash buffer")
+            })?;
+            let st = update(hh, data);
             if st < 0 {
                 return Err(std::io::Error::other(format!(
                     "BCryptHashData 0x{:08X}",
@@ -83,6 +97,26 @@ impl Drop for Sha256Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_read_never_reaches_bcrypt_hash_data() {
+        struct Oversized;
+        impl Read for Oversized {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(buf.len() + 1)
+            }
+        }
+        let p = Sha256Provider::open().unwrap();
+        let mut calls = 0;
+        let error = p
+            .hash_reader_with(Oversized, |_, _| {
+                calls += 1;
+                -1 // Do not dereference an invalid span, even on regression.
+            })
+            .unwrap_err();
+        assert_eq!(calls, 0);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn known_vectors() {
