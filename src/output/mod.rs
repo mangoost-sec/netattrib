@@ -55,7 +55,7 @@ impl Enricher {
 
     pub fn services(&self, p: &Process) -> Option<Arc<str>> {
         if p.name.eq_ignore_ascii_case("svchost.exe") {
-            self.services.get(p.pid)
+            self.services.joined_for_instance(p)
         } else {
             None
         }

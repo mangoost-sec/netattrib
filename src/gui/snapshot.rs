@@ -506,6 +506,7 @@ impl TreeBuilder {
             .then(|| enr.dns.lookup(remote_ip, proc.pid))
             .flatten();
         Conn {
+            attribution: proc.attribution,
             proc,
             node,
             key,
@@ -521,7 +522,6 @@ impl TreeBuilder {
             first_seen: 0,
             closed: None,
             source: Source::Snapshot,
-            attribution: Attribution::Exact,
             link: None,
         }
     }
@@ -539,7 +539,7 @@ impl TreeBuilder {
                 candidates
                     .iter()
                     .copied()
-                    .filter(|p| could_parent(p, child))
+                    .filter(|p| p.could_parent(child.pid, child.create_time))
                     .max_by_key(|p| p.create_time)
             }) {
                 self.add(parent.clone(), enr);
@@ -566,7 +566,7 @@ impl TreeBuilder {
                 cands
                     .iter()
                     .copied()
-                    .filter(|&j| could_parent(&self.nodes[j].proc, p))
+                    .filter(|&j| self.nodes[j].proc.could_parent(p.pid, p.create_time))
                     .max_by_key(|&j| self.nodes[j].proc.create_time)
             });
         }
@@ -598,17 +598,6 @@ impl TreeBuilder {
         }
         (self.nodes, roots, preorder, self.index)
     }
-}
-
-fn could_parent(parent: &Process, child: &Process) -> bool {
-    parent.pid != child.pid
-        && parent.pid != 0
-        && parent.attribution != Attribution::Exited
-        && child.create_time != 0
-        && parent.create_time <= child.create_time
-        && parent
-            .exit_time()
-            .is_none_or(|exit| exit > child.create_time)
 }
 
 fn walk(nodes: &[Node], from: &[usize], seen: &mut [bool], out: &mut Vec<usize>) {

@@ -30,18 +30,17 @@ pub struct ServiceMap {
 }
 
 impl ServiceMap {
-    pub fn get(&self, pid: u32) -> Option<Arc<str>> {
-        self.map
-            .read()
-            .unwrap()
-            .by_pid
-            .get(&pid)
-            .map(|host| host.joined.clone())
+    pub fn joined_for_instance(&self, proc: &Process) -> Option<Arc<str>> {
+        self.hosted(proc, |host| host.joined.clone())
+    }
+
+    pub fn for_instance(&self, proc: &Process) -> Option<Arc<[String]>> {
+        self.hosted(proc, |host| host.names.clone())
     }
 
     /// The SCM reports PIDs, not process instances. Don't attach its sample to a
     /// generation that wasn't known to span the enumeration.
-    pub fn for_instance(&self, proc: &Process) -> Option<Arc<[String]>> {
+    fn hosted<T>(&self, proc: &Process, select: impl FnOnce(&Hosted) -> T) -> Option<T> {
         let sample = self.map.read().unwrap();
         if proc.create_time == 0
             || proc.create_time > sample.started
@@ -49,7 +48,7 @@ impl ServiceMap {
         {
             return None;
         }
-        sample.by_pid.get(&proc.pid).map(|host| host.names.clone())
+        sample.by_pid.get(&proc.pid).map(select)
     }
 
     pub fn refresh(&self) {
@@ -141,4 +140,49 @@ fn enumerate() -> Option<HashMap<u32, Hosted>> {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn pr2a_cli_service_label_requires_instance_spanning_sample() {
+    use crate::{
+        dns::Dns,
+        model::Attribution,
+        output::Enricher,
+        process::{ProcessTable, Seed},
+    };
+    let enr = Enricher {
+        dns: Dns::new(false, 0),
+        services: Arc::new(ServiceMap::default()),
+    };
+    *enr.services.map.write().unwrap() = Sample {
+        started: 10,
+        finished: 11,
+        by_pid: HashMap::from([(
+            300,
+            Hosted {
+                names: Arc::from(["LaterSvc".into()]),
+                joined: Arc::from("LaterSvc"),
+            },
+        )]),
+    };
+    for (created, exit, expected) in [
+        (2, Some(3), None),
+        (10, Some(11), None),
+        (11, None, None),
+        (10, Some(12), Some("LaterSvc")),
+    ] {
+        let mut table = ProcessTable::new(Default::default(), std::sync::mpsc::channel().0);
+        let p = table.insert(Seed {
+            pid: 300,
+            ppid: 0,
+            create_time: created,
+            session_id: 0,
+            name: "svchost.exe".into(),
+            path: String::new(),
+            attribution: Attribution::Exact,
+            exit_time: exit,
+        });
+        assert_eq!(enr.services(&p).as_deref(), expected);
+    }
 }

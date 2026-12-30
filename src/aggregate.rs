@@ -6,7 +6,7 @@
 //! into a local outbox and handed to the output channel *after* the lock is released, with
 //! `try_send` so a slow sink can never stall kernel event delivery (drops are counted).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -24,6 +24,7 @@ use crate::util::{FileTime, TICKS_PER_MS, TICKS_PER_SEC};
 /// (real-time buffers from different CPUs are not delivered in strict order).
 const PENDING_WAIT: u64 = 1500 * TICKS_PER_MS;
 const MAX_PENDING: usize = 50_000;
+const MAX_PENDING_DNS: usize = 1024;
 /// Suppress resurrection of a closed flow by late table rows / late ETW data events.
 const TOMBSTONE_TTL: u64 = 240 * TICKS_PER_SEC;
 const TOMBSTONE_POLL_GUARD: u64 = 5 * TICKS_PER_SEC;
@@ -59,6 +60,13 @@ pub struct Counters {
     pub deferred: AtomicU64,
     pub polls: AtomicU64,
     pub etw_lost: AtomicU64,
+    pub snapshot_failures: AtomicU64,
+    pub rejected_descriptors: AtomicU64,
+    pub short_network_records: AtomicU64,
+    pub dns_decode_failures: AtomicU64,
+    pub stop_name_failures: AtomicU64,
+    pub dns_unresolved: AtomicU64,
+    pub dns_overflow: AtomicU64,
 }
 
 struct Flow {
@@ -73,7 +81,6 @@ struct Flow {
     rx: u64,
     retrans: u32,
     source: Source,
-    attribution: Attribution,
     /// `Some(deadline)` while the `open` record is withheld awaiting ETW confirmation.
     announce_by: Option<FileTime>,
     /// ETW mode: first poll in which the socket was absent from the table. The close is
@@ -115,9 +122,59 @@ pub struct ExeStats {
     pub last_seen: FileTime,
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct PollStatus {
+    pub snapshot_failed: bool,
+    pub udp4_error: Option<u32>,
+    pub udp6_error: Option<u32>,
+}
+
+impl PollStatus {
+    fn udp_valid(self, local: SocketAddr) -> bool {
+        if local.is_ipv4() {
+            self.udp4_error.is_none()
+        } else {
+            self.udp6_error.is_none()
+        }
+    }
+}
+
+struct PollSample<'a> {
+    tcp: &'a [TcpRow],
+    udp: &'a [UdpRow],
+    t1: FileTime,
+    status: PollStatus,
+}
+
 struct Listener {
     proc: Option<Arc<Process>>,
+    // Membership may change after the poll. Never emit an unpaired close.
+    announced: bool,
+    first_seen: FileTime,
     poll_gen: u64,
+}
+
+impl Listener {
+    fn announce(&mut self, proto: Proto, local: SocketAddr, out: &mut Outbox) {
+        if !self.announced {
+            if let Some(p) = self.proc.as_ref().filter(|p| p.included()) {
+                out.push(listener_record(
+                    proto,
+                    local,
+                    p,
+                    self.first_seen,
+                    EventKind::Listen,
+                ));
+                self.announced = true;
+            }
+        }
+    }
+}
+
+struct PendingDns {
+    pid: u32,
+    ts: FileTime,
+    answer: DnsAnswer,
 }
 
 pub struct State {
@@ -130,6 +187,7 @@ pub struct State {
     listeners: HashMap<(Proto, SocketAddr, u32), Listener>,
     pending: HashMap<FlowKey, Vec<NetEvent>>,
     pending_events: usize,
+    pending_dns: VecDeque<PendingDns>,
     poll_gen: u64,
     first_poll_done: bool,
     last_gc: FileTime,
@@ -172,6 +230,7 @@ impl Engine {
                 listeners: HashMap::new(),
                 pending: HashMap::new(),
                 pending_events: 0,
+                pending_dns: VecDeque::new(),
                 poll_gen: 0,
                 first_poll_done: false,
                 last_gc: now,
@@ -217,13 +276,25 @@ impl Engine {
     pub fn on_process_start(&self, seed: Seed) {
         let pid = seed.pid;
         self.with_state(|st, cfg, dns, out| {
-            st.procs.insert(seed);
+            let started = st.procs.insert(seed);
+            let tree = st.procs.tree() && started.included();
+            if tree && cfg.listening {
+                for (&(proto, local, _), listener) in &mut st.listeners {
+                    listener.announce(proto, local, out);
+                }
+            }
+            // Inclusion has propagated through all affected descendants before replay.
+            st.retry_dns(None, cfg, dns, &self.counters, out);
             // Events that raced ahead of this ProcessStart can be attributed right away.
             if !st.pending.is_empty() {
                 let keys: Vec<FlowKey> = st
                     .pending
                     .iter()
-                    .filter(|(_, events)| events[0].pid == pid)
+                    .filter(|(_, events)| {
+                        let first = events[0];
+                        (tree || first.pid == pid)
+                            && st.procs.ready_after_start(first.pid, first.ts)
+                    })
                     .map(|(k, _)| *k)
                     .collect();
                 for k in keys {
@@ -238,45 +309,14 @@ impl Engine {
     }
 
     pub fn on_dns(&self, pid: u32, ts: FileTime, answer: DnsAnswer) {
-        let dns_events = self.cfg.dns_events;
-        self.with_state(|st, _, _, out| {
-            let Some(p) = st.procs.lookup(pid, ts) else {
-                return;
-            };
-            if !p.included {
-                return;
-            }
-            let i = st.exe_for(&p, ts);
-            let e = &mut st.exes[i];
-            if e.dns_names.len() < MAX_DNS_NAMES_PER_EXE || e.dns_names.contains_key(&answer.query)
-            {
-                *e.dns_names.entry(answer.query.clone()).or_insert(0) += 1;
-            }
-            if dns_events {
-                let first = answer.addrs.first().copied();
-                let v4 = first.is_none_or(|a| a.is_ipv4());
-                out.push(Record {
-                    ts,
-                    kind: EventKind::Dns,
-                    proc: p,
-                    key: FlowKey {
-                        proto: Proto::Udp,
-                        local: unspecified(v4),
-                        remote: first
-                            .map(|a| SocketAddr::new(a, 53))
-                            .unwrap_or_else(|| unspecified(v4)),
-                    },
-                    state: ConnState::Unknown,
-                    direction: Direction::Outbound,
-                    bytes_sent: 0,
-                    bytes_recv: 0,
-                    retransmits: 0,
-                    duration: 0,
-                    source: Source::Etw,
-                    attribution: Attribution::Exact,
-                    reason: None,
-                    dns: Some(Arc::new(answer)),
-                });
+        self.with_state(|st, cfg, dns, out| {
+            let ev = PendingDns { pid, ts, answer };
+            if let Some(ev) = st.apply_dns(ev, cfg, dns, out) {
+                if st.pending_dns.len() < MAX_PENDING_DNS {
+                    st.pending_dns.push_back(ev);
+                } else {
+                    self.counters.dns_overflow.fetch_add(1, Ordering::Relaxed);
+                }
             }
         });
     }
@@ -328,13 +368,30 @@ impl Engine {
 
     /// `t1` must be the time the tables were read (before any process snapshot) so PID
     /// ownership is evaluated at the instant the table reported it.
-    pub fn on_poll(&self, tcp: &[TcpRow], udp: &[UdpRow], t1: FileTime) {
+    pub fn on_poll(&self, tcp: &[TcpRow], udp: &[UdpRow], t1: FileTime, status: PollStatus) {
         self.counters.polls.fetch_add(1, Ordering::Relaxed);
-        self.with_state(|st, cfg, dns, out| st.poll(tcp, udp, t1, cfg, dns, out));
+        // The tables and the required refresh form one observation. Don't advance
+        // the sweep or replace owners on a sample we couldn't validate.
+        if status.snapshot_failed {
+            self.counters
+                .snapshot_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let sample = PollSample {
+            tcp,
+            udp,
+            t1,
+            status,
+        };
+        self.with_state(|st, cfg, dns, out| st.poll(sample, cfg, dns, out));
     }
 
     pub fn tick(&self, now: FileTime) {
-        self.with_state(|st, cfg, dns, out| st.tick(now, cfg, dns, out));
+        self.with_state(|st, cfg, dns, out| {
+            st.tick(now, cfg, dns, out);
+            st.retry_dns(Some(now), cfg, dns, &self.counters, out);
+        });
     }
 
     /// Emits a `close` (reason `shutdown`) for every open flow so exported byte counters are final.
@@ -344,6 +401,7 @@ impl Engine {
             for k in keys {
                 st.resolve_pending(k, Some(FileTime::MAX), cfg, dns, out);
             }
+            st.retry_dns(Some(FileTime::MAX), cfg, dns, &self.counters, out);
             let keys: Vec<FlowKey> = st.flows.keys().copied().collect();
             for k in keys {
                 st.close(k, now, CloseReason::Shutdown, out);
@@ -364,7 +422,7 @@ impl Engine {
             .iter()
             .map(|(&(proto, local, pid), l)| BindOwner {
                 proto,
-                local,
+                local: canonical(local),
                 pid,
                 proc: l.proc.clone(),
             })
@@ -412,6 +470,90 @@ impl State {
         });
         self.exe_index.insert(p.key.clone(), i);
         i
+    }
+
+    /// Return the completion only if it still needs process evidence. Even the
+    /// passive hint must wait for inclusion: other processes can see that cache.
+    fn apply_dns(
+        &mut self,
+        ev: PendingDns,
+        cfg: &EngineConfig,
+        dns: &Dns,
+        out: &mut Outbox,
+    ) -> Option<PendingDns> {
+        let Some(p) = self.procs.lookup(ev.pid, ev.ts) else {
+            return Some(ev);
+        };
+        if self.procs.awaiting_start(&p) {
+            return Some(ev);
+        }
+        if !p.included() {
+            return None;
+        }
+        let PendingDns { pid, ts, answer } = ev;
+        if !dns.observe_answer(pid, &answer.query, &answer.addrs) {
+            return None;
+        }
+        let i = self.exe_for(&p, ts);
+        let e = &mut self.exes[i];
+        if e.dns_names.len() < MAX_DNS_NAMES_PER_EXE || e.dns_names.contains_key(&answer.query) {
+            *e.dns_names.entry(answer.query.clone()).or_insert(0) += 1;
+        }
+        if cfg.dns_events {
+            let first = answer.addrs.first().copied();
+            let v4 = first.is_none_or(|a| a.is_ipv4());
+            out.push(Record {
+                ts,
+                kind: EventKind::Dns,
+                attribution: p.attribution,
+                proc: p,
+                key: FlowKey {
+                    proto: Proto::Udp,
+                    local: unspecified(v4),
+                    remote: first
+                        .map(|a| SocketAddr::new(a, 53))
+                        .unwrap_or_else(|| unspecified(v4)),
+                },
+                state: ConnState::Unknown,
+                direction: Direction::Outbound,
+                bytes_sent: 0,
+                bytes_recv: 0,
+                retransmits: 0,
+                duration: 0,
+                source: Source::Etw,
+                reason: None,
+                dns: Some(Arc::new(answer)),
+            });
+        }
+        None
+    }
+
+    /// Starts retry immediately. Housekeeping and shutdown make one last
+    /// timestamped lookup, never a guess based on the PID's current owner.
+    fn retry_dns(
+        &mut self,
+        now: Option<FileTime>,
+        cfg: &EngineConfig,
+        dns: &Dns,
+        c: &Counters,
+        out: &mut Outbox,
+    ) {
+        for _ in 0..self.pending_dns.len() {
+            let ev = self.pending_dns.pop_front().unwrap();
+            let due = match now {
+                Some(t) => t >= ev.ts.saturating_add(PENDING_WAIT),
+                None => self.procs.ready_after_start(ev.pid, ev.ts),
+            };
+            if !due {
+                self.pending_dns.push_back(ev);
+            } else if let Some(ev) = self.apply_dns(ev, cfg, dns, out) {
+                if now.is_some() {
+                    c.dns_unresolved.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.pending_dns.push_back(ev);
+                }
+            }
+        }
     }
 
     fn net(&mut self, ev: NetEvent, cfg: &EngineConfig, dns: &Dns, c: &Counters, out: &mut Outbox) {
@@ -535,16 +677,19 @@ impl State {
         if ev.pid == 0 {
             return NetOutcome::Unattributed;
         }
-        let (proc, attr) = match owner {
-            Some(proc) => (proc, Attribution::Exact),
-            None if force => {
-                let proc = self.procs.resolve(ev.pid, ev.ts);
-                let attr = proc.attribution;
-                (proc, attr)
-            }
+        let proc = match owner {
+            Some(proc) => proc,
+            None if force => self.procs.resolve(ev.pid, ev.ts),
             None => return NetOutcome::Deferred,
         };
-        self.open_from_etw(ev, proc, attr, dns, out);
+        if self.procs.awaiting_start(&proc) {
+            return if force {
+                NetOutcome::Applied
+            } else {
+                NetOutcome::Deferred
+            };
+        }
+        self.open_from_etw(ev, proc, dns, out);
         NetOutcome::Applied
     }
 
@@ -575,14 +720,7 @@ impl State {
         }
     }
 
-    fn open_from_etw(
-        &mut self,
-        ev: NetEvent,
-        proc: Arc<Process>,
-        attribution: Attribution,
-        dns: &Dns,
-        out: &mut Outbox,
-    ) {
+    fn open_from_etw(&mut self, ev: NetEvent, proc: Arc<Process>, dns: &Dns, out: &mut Outbox) {
         let (state, dir) = match (ev.key.proto, ev.op) {
             (Proto::Tcp, NetOp::Connect) => (ConnState::Established, Direction::Outbound),
             (Proto::Tcp, NetOp::Accept) => (ConnState::Established, Direction::Inbound),
@@ -591,18 +729,7 @@ impl State {
             (Proto::Udp, NetOp::Send) => (ConnState::Active, Direction::Outbound),
             (Proto::Udp, _) => (ConnState::Active, Direction::Inbound),
         };
-        self.open(
-            ev.key,
-            proc,
-            state,
-            dir,
-            ev.ts,
-            Source::Etw,
-            attribution,
-            None,
-            dns,
-            out,
-        );
+        self.open(ev.key, proc, state, dir, ev.ts, Source::Etw, None, dns, out);
         if let Some(f) = self.flows.get_mut(&ev.key) {
             apply_op(f, &ev);
             f.state = state;
@@ -631,12 +758,11 @@ impl State {
         dir: Direction,
         ts: FileTime,
         source: Source,
-        attribution: Attribution,
         announce_by: Option<FileTime>,
         dns: &Dns,
         out: &mut Outbox,
     ) {
-        let exe = if proc.included {
+        let exe = if proc.included() {
             Some(self.exe_for(&proc, ts))
         } else {
             None
@@ -676,7 +802,6 @@ impl State {
             rx: 0,
             retrans: 0,
             source,
-            attribution,
             announce_by,
             missing_since: None,
             poll_gen: 0,
@@ -736,15 +861,13 @@ impl State {
         self.tombstones.remove(&key);
     }
 
-    fn poll(
-        &mut self,
-        tcp: &[TcpRow],
-        udp: &[UdpRow],
-        t1: FileTime,
-        cfg: &EngineConfig,
-        dns: &Dns,
-        out: &mut Outbox,
-    ) {
+    fn poll(&mut self, sample: PollSample<'_>, cfg: &EngineConfig, dns: &Dns, out: &mut Outbox) {
+        let PollSample {
+            tcp,
+            udp,
+            t1,
+            status,
+        } = sample;
         self.poll_gen += 1;
         let gen = self.poll_gen;
         let source = if self.first_poll_done {
@@ -821,11 +944,9 @@ impl State {
                 continue;
             }
             let proc = self.procs.resolve(r.pid, t1);
-            let attr = if proc.attribution == Attribution::Exited {
-                Attribution::Exited
-            } else {
-                Attribution::Exact
-            };
+            if self.procs.awaiting_start(&proc) {
+                continue;
+            }
             let dir = if self.listen_ports.contains(&r.local.port()) {
                 Direction::Inbound
             } else {
@@ -834,18 +955,7 @@ impl State {
             // With ETW running, the table poll can see a socket before its ETW events are
             // delivered. Track it now, but let ETW claim (and timestamp) it before announcing.
             let announce_by = cfg.etw.then_some(t1 + ETW_CONFIRM_WINDOW);
-            self.open(
-                key,
-                proc,
-                r.state,
-                dir,
-                t1,
-                source,
-                attr,
-                announce_by,
-                dns,
-                out,
-            );
+            self.open(key, proc, r.state, dir, t1, source, announce_by, dns, out);
             if let Some(f) = self.flows.get_mut(&key) {
                 f.poll_gen = gen;
                 f.last_poll_at = t1;
@@ -880,16 +990,18 @@ impl State {
 
         if cfg.listening || cfg.inspect_binds {
             for r in udp {
-                if !cfg.include_loopback && r.local.ip().is_loopback() {
+                if !status.udp_valid(r.local)
+                    || (!cfg.include_loopback && canonical(r.local).ip().is_loopback())
+                {
                     continue;
                 }
                 self.listener_seen(Proto::Udp, r.local, r.pid, t1, cfg, out);
             }
             self.listeners.retain(|&(proto, local, _), l| {
-                if l.poll_gen == gen {
+                if l.poll_gen == gen || (proto == Proto::Udp && !status.udp_valid(local)) {
                     return true;
                 }
-                if let Some(p) = l.proc.as_ref().filter(|p| cfg.listening && p.included) {
+                if let Some(p) = l.proc.as_ref().filter(|_| l.announced) {
                     out.push(listener_record(proto, local, p, t1, EventKind::Close));
                 }
                 false
@@ -916,19 +1028,23 @@ impl State {
         });
         let l = self.listeners.entry(k).or_insert(Listener {
             proc: None,
+            announced: false,
+            first_seen: ts,
             poll_gen: 0,
         });
         let changed =
             l.proc.as_deref().map(|p| p.create_time) != proc.as_deref().map(|p| p.create_time);
         l.poll_gen = self.poll_gen;
         let previous = std::mem::replace(&mut l.proc, proc);
-        if changed && cfg.listening {
-            if let Some(p) = previous.as_ref().filter(|p| p.included) {
+        if changed {
+            if let Some(p) = previous.as_ref().filter(|_| l.announced) {
                 out.push(listener_record(proto, local, p, ts, EventKind::Close));
             }
-            if let Some(p) = l.proc.as_ref().filter(|p| p.included) {
-                out.push(listener_record(proto, local, p, ts, EventKind::Listen));
-            }
+            l.announced = false;
+            l.first_seen = ts;
+        }
+        if cfg.listening {
+            l.announce(proto, local, out);
         }
     }
 
@@ -1078,11 +1194,7 @@ fn record(
         retransmits: f.retrans,
         duration: ts.saturating_sub(f.first_seen),
         source: f.source,
-        attribution: if f.proc.attribution == Attribution::Exited {
-            Attribution::Exited
-        } else {
-            f.attribution
-        },
+        attribution: f.proc.attribution,
         reason,
         dns: None,
     }
@@ -1095,6 +1207,7 @@ fn listener_record(
     ts: FileTime,
     kind: EventKind,
 ) -> Record {
+    let local = canonical(local);
     Record {
         ts,
         kind,
@@ -1283,7 +1396,7 @@ impl State {
                 first_seen: f.first_seen,
                 last_activity: f.last_activity,
                 source: f.source,
-                attribution: f.attribution,
+                attribution: f.proc.attribution,
             })
             .collect();
         let live_total = live.len();
@@ -1296,7 +1409,7 @@ impl State {
             live_total,
             flows_tracked: self.flows.len(),
             procs_alive: self.procs.alive_count(),
-            pending: self.pending.len(),
+            pending: self.pending.len() + self.pending_dns.len(),
         }
     }
 }
@@ -1306,6 +1419,14 @@ mod tests {
     use super::*;
     use crate::filter::Filter;
     use std::sync::mpsc::{channel, sync_channel, Receiver};
+
+    mod pr2a;
+
+    impl Engine {
+        fn poll_ok(&self, tcp: &[TcpRow], udp: &[UdpRow], t: u64) {
+            self.on_poll(tcp, udp, t, PollStatus::default());
+        }
+    }
 
     const S: u64 = TICKS_PER_SEC;
 
@@ -1447,7 +1568,7 @@ mod tests {
             }],
             t + 2,
         );
-        e.on_poll(
+        e.poll_ok(
             &[row(
                 key("192.0.2.1:443", 51516),
                 ConnState::Established,
@@ -1490,7 +1611,7 @@ mod tests {
                 pid: 0,
             }];
             let udp = [100, 200, 200].map(|pid| UdpRow { local, pid });
-            e.on_poll(&tcp, &udp, 2 * S);
+            e.poll_ok(&tcp, &udp, 2 * S);
             let (_, binds) = e.process_context();
             assert_eq!(binds.len(), 3);
             assert!(binds.iter().any(|b| b.pid == 0 && b.proc.is_none()));
@@ -1512,7 +1633,7 @@ mod tests {
                 attribution: Attribution::Exact,
                 exit_time: None,
             });
-            e.on_poll(&[], &udp[..1], 4 * S);
+            e.poll_ok(&[], &udp[..1], 4 * S);
             let (_, binds) = e.process_context();
             assert_eq!(binds.len(), 1);
             assert_eq!(binds[0].proc.as_ref().unwrap().create_time, 3 * S);
@@ -1718,17 +1839,17 @@ mod tests {
             state: ConnState::Established,
             pid: 100,
         };
-        e.on_poll(&[row], &[], 2 * S);
+        e.poll_ok(&[row], &[], 2 * S);
         let recs = drain(&rx);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].source, Source::Snapshot);
         let mut row2 = row;
         row2.state = ConnState::CloseWait;
-        e.on_poll(&[row2], &[], 3 * S);
+        e.poll_ok(&[row2], &[], 3 * S);
         let recs = drain(&rx);
         assert_eq!(recs[0].kind, EventKind::State);
         assert_eq!(recs[0].state, ConnState::CloseWait);
-        e.on_poll(&[], &[], 4 * S);
+        e.poll_ok(&[], &[], 4 * S);
         let recs = drain(&rx);
         assert_eq!(recs[0].kind, EventKind::Close);
         assert_eq!(recs[0].reason, Some(CloseReason::Gone));
@@ -1748,7 +1869,7 @@ mod tests {
             pid: 100,
         };
         // Well past the 5 s echo guard, the half-closed socket is still in the table.
-        e.on_poll(&[lingering], &[], 30 * S);
+        e.poll_ok(&[lingering], &[], 30 * S);
         assert!(
             drain(&rx).is_empty(),
             "FIN_WAIT2 echo must not resurrect the flow"
@@ -1759,7 +1880,7 @@ mod tests {
             state: ConnState::Established,
             ..lingering
         };
-        e.on_poll(&[reused], &[], 60 * S);
+        e.poll_ok(&[reused], &[], 60 * S);
         let recs = drain(&rx);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].kind, EventKind::Open);
@@ -1782,7 +1903,7 @@ mod tests {
         e.on_net(ev(100, NetOp::Send, k, 31, 3 * S));
         // The new owner's first observed event can be data if its Connect was lost.
         e.on_net(ev(200, NetOp::Send, k, 17, 5 * S));
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 4 * S);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 4 * S);
         e.on_net(ev(100, NetOp::Recv, k, 90, 4 * S));
         e.on_net(ev(100, NetOp::Disconnect, k, 0, 6 * S));
         e.on_net(ev(200, NetOp::Disconnect, k, 0, 7 * S));
@@ -1815,7 +1936,7 @@ mod tests {
             let established = row(k, ConnState::Established, 100);
             e.on_net(ev(100, NetOp::Connect, k, 0, 2 * S));
             e.on_net(ev(100, NetOp::Send, k, 31, 3 * S));
-            e.on_poll(&[established], &[], 4 * S);
+            e.poll_ok(&[established], &[], 4 * S);
             e.on_process_start(Seed {
                 pid: 100,
                 ppid: 1,
@@ -1828,7 +1949,7 @@ mod tests {
             });
             let connect = ev(100, NetOp::Connect, k, 0, 6 * S);
             if polled {
-                e.on_poll(&[established], &[], 7 * S);
+                e.poll_ok(&[established], &[], 7 * S);
                 let records = drain(&rx);
                 assert_eq!(records.len(), 2, "only the old owner's open and close");
                 assert_eq!(records[1].reason, Some(CloseReason::Gone));
@@ -1869,12 +1990,12 @@ mod tests {
     fn ownerless_terminal_row_updates_state_without_replacing_owner() {
         let (e, rx) = engine(Filter::default());
         let k = key("198.18.0.17:80", 24353);
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 2 * S);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 2 * S);
         let replacement = row(k, ConnState::Established, 200);
         assert!(e.has_unknown_rows(&[replacement], &[]));
-        e.on_poll(&[replacement], &[], 3 * S);
-        e.on_poll(&[row(k, ConnState::TimeWait, 0)], &[], 4 * S);
-        e.on_poll(&[], &[], 5 * S);
+        e.poll_ok(&[replacement], &[], 3 * S);
+        e.poll_ok(&[row(k, ConnState::TimeWait, 0)], &[], 4 * S);
+        e.poll_ok(&[], &[], 5 * S);
 
         let records = drain(&rx);
         assert_eq!(records.len(), 5);
@@ -1894,9 +2015,9 @@ mod tests {
         // The self-test race: poll at t=6.0 s sees the socket, its ETW Connect (t=5.2 s) is
         // delivered at t=6.4 s.
         let (e, rx) = engine_with(Filter::default(), true);
-        e.on_poll(&[], &[], 2 * S); // initial snapshot (empty)
+        e.poll_ok(&[], &[], 2 * S); // initial snapshot (empty)
         let k = key("198.18.0.17:80", 24350);
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 6 * S);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 6 * S);
         assert!(
             drain(&rx).is_empty(),
             "poll-discovered socket is held for ETW confirmation"
@@ -1924,12 +2045,12 @@ mod tests {
     #[test]
     fn etw_disconnect_wins_over_poll_disappearance() {
         let (e, rx) = engine_with(Filter::default(), true);
-        e.on_poll(&[], &[], 2 * S);
+        e.poll_ok(&[], &[], 2 * S);
         let k = key("198.18.0.17:80", 30121);
         e.on_net(ev(100, NetOp::Connect, k, 0, 3 * S));
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 3 * S + S / 4);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 3 * S + S / 4);
         // The socket is gone from the table before ETW delivered its last events.
-        e.on_poll(&[], &[], 3 * S + S / 2);
+        e.poll_ok(&[], &[], 3 * S + S / 2);
         e.on_net(ev(100, NetOp::Recv, k, 928, 3 * S + S / 10));
         e.on_net(ev(100, NetOp::Disconnect, k, 0, 3 * S + S / 5));
         let recs = drain(&rx);
@@ -1948,11 +2069,11 @@ mod tests {
     #[test]
     fn vanished_flow_without_etw_close_is_gone_after_window() {
         let (e, rx) = engine_with(Filter::default(), true);
-        e.on_poll(&[], &[], 2 * S);
+        e.poll_ok(&[], &[], 2 * S);
         let k = key("20.1.1.9:443", 50200);
         e.on_net(ev(100, NetOp::Connect, k, 0, 3 * S));
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 4 * S);
-        e.on_poll(&[], &[], 5 * S);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 4 * S);
+        e.poll_ok(&[], &[], 5 * S);
         e.tick(6 * S);
         assert!(
             drain(&rx).iter().all(|r| r.kind != EventKind::Close),
@@ -1972,11 +2093,11 @@ mod tests {
     #[test]
     fn unconfirmed_poll_flow_is_announced_after_window() {
         let (e, rx) = engine_with(Filter::default(), true);
-        e.on_poll(&[], &[], 2 * S);
+        e.poll_ok(&[], &[], 2 * S);
         let k = key("20.1.1.1:443", 50100);
         let r = row(k, ConnState::Established, 100);
-        e.on_poll(&[r], &[], 10 * S);
-        e.on_poll(&[row(k, ConnState::CloseWait, 100)], &[], 11 * S);
+        e.poll_ok(&[r], &[], 10 * S);
+        e.poll_ok(&[row(k, ConnState::CloseWait, 100)], &[], 11 * S);
         e.tick(12 * S);
         assert!(drain(&rx).is_empty(), "no state record before the open");
         e.tick(10 * S + ETW_CONFIRM_WINDOW);
@@ -1992,11 +2113,11 @@ mod tests {
     #[test]
     fn provisional_flow_closing_early_emits_open_then_close() {
         let (e, rx) = engine_with(Filter::default(), true);
-        e.on_poll(&[], &[], 2 * S);
+        e.poll_ok(&[], &[], 2 * S);
         let k = key("20.1.1.2:443", 50101);
-        e.on_poll(&[row(k, ConnState::Established, 100)], &[], 10 * S);
+        e.poll_ok(&[row(k, ConnState::Established, 100)], &[], 10 * S);
         // Gone from the table before its confirmation window ended, and ETW never spoke.
-        e.on_poll(&[], &[], 11 * S);
+        e.poll_ok(&[], &[], 11 * S);
         assert!(drain(&rx).is_empty());
         // One housekeeping pass past both windows: the open must precede the close.
         e.tick(11 * S + ETW_CONFIRM_WINDOW);
@@ -2011,7 +2132,7 @@ mod tests {
         let (e, rx) = engine_with(Filter::default(), true);
         let old = key("20.1.1.3:443", 50102);
         let fresh = key("20.1.1.4:443", 50103);
-        e.on_poll(
+        e.poll_ok(
             &[
                 row(old, ConnState::Established, 100),
                 row(fresh, ConnState::Established, 100),

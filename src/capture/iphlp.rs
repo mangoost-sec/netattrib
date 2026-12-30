@@ -134,8 +134,12 @@ impl IpHelper {
         }))
     }
 
-    pub fn udp(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {
+    pub fn udp(&mut self, out: &mut Vec<UdpRow>) -> [Result<(), u32>; 2] {
         out.clear();
+        [self.udp4(out), self.udp6(out)]
+    }
+
+    fn udp4(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {
         self.fetch(|p, s| unsafe {
             GetExtendedUdpTable(p, s, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)
         })?;
@@ -146,14 +150,16 @@ impl IpHelper {
             )),
             pid: r.dwOwningPid,
         }));
+        Ok(())
+    }
+
+    fn udp6(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {
         self.fetch(|p, s| unsafe {
             GetExtendedUdpTable(p, s, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)
         })?;
         out.extend(self.rows::<MIB_UDP6ROW_OWNER_PID>().map(|r| UdpRow {
-            local: canonical(SocketAddr::from((
-                Ipv6Addr::from(r.ucLocalAddr),
-                port(r.dwLocalPort),
-            ))),
+            // Keep the table family for expiry, even for mapped IPv4 addresses.
+            local: SocketAddr::from((Ipv6Addr::from(r.ucLocalAddr), port(r.dwLocalPort))),
             pid: r.dwOwningPid,
         }));
         Ok(())
@@ -186,7 +192,7 @@ mod tests {
         let port = s.local_addr().unwrap().port();
         let mut h = IpHelper::default();
         let mut rows = Vec::new();
-        h.udp(&mut rows).unwrap();
+        h.udp(&mut rows)[0].unwrap();
         assert!(rows
             .iter()
             .any(|r| r.local.port() == port && r.pid == std::process::id()));

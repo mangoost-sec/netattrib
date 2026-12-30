@@ -101,14 +101,14 @@ impl Dns {
     }
 
     /// Records the answer of a DNS query made by `pid`.
-    pub fn observe_answer(&self, pid: u32, name: &str, addrs: &[IpAddr]) {
+    pub fn observe_answer(&self, pid: u32, name: &str, addrs: &[IpAddr]) -> bool {
         if addrs.is_empty() {
-            return;
+            return true;
         }
         let name: Arc<str> = Arc::from(name.trim_end_matches('.').to_lowercase());
         let expires = Instant::now() + PASSIVE_TTL;
         let Some(mut map) = capture_lock(self.passive.lock()) else {
-            return;
+            return false;
         };
         for ip in addrs {
             let e = map.entry(*ip).or_insert_with(|| PassiveEntry {
@@ -124,6 +124,7 @@ impl Dns {
         if map.len() > MAX_ENTRIES {
             evict(&mut map, |e| e.expires);
         }
+        true
     }
 
     /// Non-blocking. Prefers the name *this* process resolved, then any process's, then PTR.

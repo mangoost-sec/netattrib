@@ -1,6 +1,7 @@
 //! No live ETW. The session API imports in the parent module are replaced in test builds.
 use super::*;
 use crate::console;
+use crate::dns::Dns;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::mpsc::channel;
 
@@ -96,8 +97,8 @@ fn ctx() -> Arc<Consumer> {
     };
     let table = crate::ProcessTable::new(Default::default(), channel().0);
     Arc::new(Consumer {
-        engine: Arc::new(Engine::new(cfg, table, None, dns.clone())),
-        dns,
+        tcp_data: true,
+        engine: Arc::new(Engine::new(cfg, table, None, dns)),
     })
 }
 
@@ -334,4 +335,117 @@ fn emergency_uses_acquired_handle_and_disarms_after_stop_or_absence() {
         assert_eq!(STOP_HANDLE.load(Ordering::SeqCst), HANDLE);
         assert_eq!(STOPS.load(Ordering::SeqCst), 1);
     }
+}
+
+fn network(ctx: &Consumer, id: u16, version: u8, opcode: u8, len: usize) {
+    let mut rec = EVENT_RECORD {
+        UserContext: std::ptr::from_ref(ctx).cast_mut().cast(),
+        ..Default::default()
+    };
+    rec.EventHeader.ProviderId = KERNEL_NETWORK;
+    let d = &mut rec.EventHeader.EventDescriptor;
+    d.Id = id;
+    d.Version = version;
+    d.Opcode = opcode;
+    let mut data = [0u8; 68];
+    data[4] = 73;
+    rec.UserData = data.as_mut_ptr().cast();
+    rec.UserDataLength = len as u16;
+    unsafe { dispatch(&rec) };
+}
+
+#[test]
+fn pr2a_no_bytes_is_enforced_by_callback() {
+    let mut c = ctx();
+    Arc::get_mut(&mut c).unwrap().tcp_data = false;
+    for (id, op) in [
+        (10, 10),
+        (11, 11),
+        (26, 10),
+        (27, 11),
+        (42, 42),
+        (59, 43),
+        (28, 12),
+    ] {
+        network(&c, id, 0, op, 68);
+    }
+    assert_eq!(c.engine.counters.net_events.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn pr2a_filter_retry_is_specific_to_filter_errors() {
+    for (code, retry) in [(5, false), (87, true), (50, true), (8, false)] {
+        let params = ENABLE_TRACE_PARAMETERS {
+            FilterDescCount: 1,
+            ..Default::default()
+        };
+        let result =
+            EtwSession::enable_filtered(params, |p| if p.FilterDescCount == 1 { code } else { 0 });
+        assert_eq!(result, if retry { Ok(()) } else { Err(code) });
+    }
+}
+
+#[test]
+fn pr2a_network_requires_manifest_v0_descriptor_and_only_reads_prefix() {
+    let c = ctx();
+    let mut n = 0;
+    for (op, full) in [
+        (10, 36),
+        (11, 28),
+        (12, 44),
+        (13, 28),
+        (14, 28),
+        (15, 44),
+        (16, 28),
+        (42, 28),
+        (43, 28),
+    ] {
+        for (id, prefix, full) in [(op, 20, full), (op + 16, 44, full + 24)] {
+            for len in [prefix - 1, prefix, full - 1, full] {
+                network(&c, id, 0, op as u8, len);
+            }
+            network(&c, id, 1, op as u8, full);
+            network(&c, id, 0, op as u8 + 1, full);
+            n += 3;
+            assert_eq!(
+                c.engine.counters.net_events.load(Ordering::Relaxed),
+                n,
+                "id {id}"
+            );
+        }
+    }
+    assert_eq!(
+        c.engine
+            .counters
+            .rejected_descriptors
+            .load(Ordering::Relaxed),
+        36
+    );
+    assert_eq!(
+        c.engine
+            .counters
+            .short_network_records
+            .load(Ordering::Relaxed),
+        54
+    );
+}
+
+#[test]
+fn pr2a_dns_status_must_be_present_and_exactly_four_bytes() {
+    for raw in [None, Some(vec![0; 3]), Some(vec![0; 5])] {
+        assert_eq!(query_status(raw), None);
+    }
+    for code in [0u32, 9003] {
+        assert_eq!(query_status(Some(code.to_le_bytes().to_vec())), Some(code));
+    }
+}
+
+#[test]
+fn pr2a_stop_name_uses_provider_ansi_and_bounded_terminator() {
+    assert_eq!(
+        decode_ansi(b"caf\xe9.exe\0tail", 1252).as_deref(),
+        Some("café.exe")
+    );
+    assert_eq!(decode_ansi(b"abc", 1252).as_deref(), Some("abc"));
+    assert_eq!(decode_ansi(b"\xff", 65001), None);
 }

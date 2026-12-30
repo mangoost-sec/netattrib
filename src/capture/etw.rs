@@ -11,7 +11,7 @@
 //!
 //! Overhead control happens in the kernel, before events reach us: keyword masks plus an
 //! `EVENT_FILTER_TYPE_EVENT_ID` allow-list (drops e.g. the TCPCopy events that would double
-//! count bytes). Kernel-Network payloads have been frozen at version 0 since Vista and are
+//! count bytes). The callback enforces the same policy. Known v0 network descriptors are
 //! decoded at fixed offsets on the hot path; the low-rate process and DNS events, whose
 //! layouts change across Windows builds (Kernel-Process start is v0..v4), are decoded by
 //! property name through TDH.
@@ -24,8 +24,9 @@ use std::thread::JoinHandle;
 use windows_sys::core::{w, GUID, PCWSTR};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_CTX_CLOSE_PENDING,
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
 };
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 #[cfg(not(test))]
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, QueryAllTracesW, StartTraceW,
@@ -52,7 +53,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::aggregate::Engine;
 use crate::console;
-use crate::dns::{parse_query_results, Dns};
+use crate::dns::parse_query_results;
 use crate::model::{canonical, DnsAnswer, FlowKey, Proto};
 use crate::process::query::normalize_nt_path;
 use crate::process::Seed;
@@ -97,11 +98,29 @@ pub struct NetEvent {
     pub size: u32,
 }
 
+/// Full sizes from the local Kernel-Network manifest. IPv6 reuses the IPv4
+/// opcodes, not the event IDs. Only the endpoint prefix is needed below.
+fn network_v0_size(id: u16, version: u8, opcode: u8) -> Option<usize> {
+    match (id, version, opcode) {
+        (10, 0, 10) => Some(36),
+        (26, 0, 10) => Some(60),
+        (12, 0, 12) | (15, 0, 15) => Some(44),
+        (28, 0, 12) | (31, 0, 15) => Some(68),
+        (11, 0, 11) | (13, 0, 13) | (14, 0, 14) | (16, 0, 16) | (42, 0, 42) | (43, 0, 43) => {
+            Some(28)
+        }
+        (27, 0, 11) | (29, 0, 13) | (30, 0, 14) | (32, 0, 16) | (58, 0, 42) | (59, 0, 43) => {
+            Some(52)
+        }
+        _ => None,
+    }
+}
+
 /// Decodes a Kernel-Network payload. Layout (all v0):
 /// `PID u32 | size u32 | daddr (4|16) | saddr (4|16) | dport u16be | sport u16be | ...`
 /// `saddr/sport` are always the local endpoint and `daddr/dport` the remote one, for both
 /// directions.
-pub fn parse_kernel_network(id: u16, data: &[u8], ts: FileTime) -> Option<NetEvent> {
+fn parse_kernel_network(id: u16, data: &[u8], ts: FileTime) -> Option<NetEvent> {
     use NetOp::*;
     let (op, proto, v6) = match id {
         10 => (Send, Proto::Tcp, false),
@@ -337,7 +356,7 @@ impl EtwSession {
             params.EnableFilterDesc = &mut desc;
             params.FilterDescCount = 1;
         }
-        let call = |p: *const ENABLE_TRACE_PARAMETERS| unsafe {
+        let call = |p: &ENABLE_TRACE_PARAMETERS| unsafe {
             EnableTraceEx2(
                 self.handle,
                 provider,
@@ -349,11 +368,25 @@ impl EtwSession {
                 p,
             )
         };
+        Self::enable_filtered(params, call)
+    }
+
+    fn enable_filtered(
+        mut params: ENABLE_TRACE_PARAMETERS,
+        call: impl Fn(&ENABLE_TRACE_PARAMETERS) -> u32,
+    ) -> Result<(), u32> {
         let rc = call(&params);
         if rc == ERROR_SUCCESS {
             return Ok(());
         }
-        // Pre-8.1 or filter rejected: fall back to callback-side filtering.
+        if params.FilterDescCount == 0
+            || !matches!(rc, ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+        {
+            return Err(rc);
+        }
+        crate::note(format!(
+            "warning: ETW ID filter rejected (error {rc}); retrying with callback filtering only"
+        ));
         params.EnableFilterDesc = std::ptr::null_mut();
         params.FilterDescCount = 0;
         match call(&params) {
@@ -472,8 +505,8 @@ fn sweep(
 // ---------------------------------------------------------------------------------------
 
 pub struct Consumer {
+    pub tcp_data: bool,
     pub engine: Arc<Engine>,
-    pub dns: Arc<Dns>,
 }
 
 struct TraceExit {
@@ -639,11 +672,28 @@ unsafe fn dispatch(rec: &EVENT_RECORD) {
         .fetch_add(1, Ordering::Relaxed);
 
     if guid_eq(&hdr.ProviderId, &KERNEL_NETWORK) {
+        if !ctx.tcp_data && KN_TCP_DATA.contains(&id) {
+            return;
+        }
+        let d = &hdr.EventDescriptor;
+        let Some(full) = network_v0_size(id, d.Version, d.Opcode) else {
+            ctx.engine
+                .counters
+                .rejected_descriptors
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let data = if rec.UserData.is_null() {
             &[][..]
         } else {
             std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
         };
+        if data.len() < full {
+            ctx.engine
+                .counters
+                .short_network_records
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(ev) = parse_kernel_network(id, data, ts) {
             ctx.engine.on_net(ev);
         }
@@ -680,26 +730,30 @@ unsafe fn dispatch(rec: &EVENT_RECORD) {
                     return;
                 };
                 let ct = tdh_u64(rec, w!("CreateTime")).unwrap_or(0);
-                let name = tdh_astr(rec, w!("ImageName")).unwrap_or_default();
+                let name = tdh_astr(rec, w!("ImageName")).unwrap_or_else(|| {
+                    ctx.engine
+                        .counters
+                        .stop_name_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    String::new()
+                });
                 ctx.engine.on_process_stop(pid, ct, ts, &name);
             }
             _ => {}
         }
     } else if guid_eq(&hdr.ProviderId, &DNS_CLIENT) && id == 3008 {
-        let (Some(name), Some(results)) = (
+        let (Some(name), Some(results), Some(status)) = (
             tdh_wstr(rec, w!("QueryName")),
             tdh_wstr(rec, w!("QueryResults")),
+            query_status(tdh_raw(rec, w!("QueryStatus"))),
         ) else {
+            ctx.engine
+                .counters
+                .dns_decode_failures
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let status = tdh_u32(rec, w!("QueryStatus")).unwrap_or(0);
         let addrs: Vec<IpAddr> = parse_query_results(&results);
-        if !addrs.is_empty() {
-            ctx.dns.observe_answer(hdr.ProcessId, &name, &addrs);
-            if console::capture_failed() {
-                return;
-            }
-        }
         ctx.engine.on_dns(
             hdr.ProcessId,
             ts,
@@ -735,6 +789,10 @@ unsafe fn tdh_raw(rec: &EVENT_RECORD, name: PCWSTR) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn query_status(raw: Option<Vec<u8>>) -> Option<u32> {
+    Some(u32::from_le_bytes(raw?.try_into().ok()?))
+}
+
 unsafe fn tdh_u32(rec: &EVENT_RECORD, name: PCWSTR) -> Option<u32> {
     let b = tdh_raw(rec, name)?;
     Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
@@ -756,8 +814,32 @@ unsafe fn tdh_wstr(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
 
 unsafe fn tdh_astr(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
     let b = tdh_raw(rec, name)?;
+    // The local Kernel-Process provider uses the system ANSI code page.
+    decode_ansi(&b, CP_ACP)
+}
+
+fn decode_ansi(b: &[u8], code_page: u32) -> Option<String> {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    Some(String::from_utf8_lossy(&b[..end]).into_owned())
+    if end == 0 {
+        return None;
+    }
+    // Strict conversion: never substitute replacement characters into an identity.
+    let n = i32::try_from(end).ok()?;
+    let mut wide = vec![0u16; end];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            b.as_ptr(),
+            n,
+            wide.as_mut_ptr(),
+            n,
+        )
+    };
+    if written == 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..written as usize]).ok()
 }
 
 #[cfg(test)]

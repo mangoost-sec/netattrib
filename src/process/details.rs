@@ -320,7 +320,7 @@ mod tests {
             path: String::new(),
             key: String::new(),
             session_id: 0,
-            included: true,
+            included: true.into(),
             attribution: crate::model::Attribution::Exact,
             placeholder: false,
             user: Default::default(),

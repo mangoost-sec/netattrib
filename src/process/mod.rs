@@ -24,9 +24,9 @@ pub mod services;
 pub mod signature;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::filter::Filter;
 use crate::model::Attribution;
@@ -58,7 +58,7 @@ pub struct Process {
     /// Aggregation key: lower-cased path, or lower-cased name when the path is unknown.
     pub key: String,
     pub session_id: u32,
-    pub included: bool,
+    included: AtomicBool,
     pub attribution: Attribution,
     /// A fallback for a network observation, not a kernel process generation.
     pub(crate) placeholder: bool,
@@ -70,6 +70,19 @@ pub struct Process {
 }
 
 impl Process {
+    pub fn included(&self) -> bool {
+        self.included.load(Ordering::Relaxed)
+    }
+
+    pub fn could_parent(&self, child_pid: u32, child_created: FileTime) -> bool {
+        self.pid != child_pid
+            && self.pid != 0
+            && self.attribution != Attribution::Exited
+            && child_created != 0
+            && self.create_time <= child_created
+            && self.exit_time().is_none_or(|exit| exit > child_created)
+    }
+
     pub fn exit_time(&self) -> Option<FileTime> {
         match self.exit_time.load(Ordering::Relaxed) {
             0 => None,
@@ -113,6 +126,8 @@ pub struct Seed {
 
 pub struct ProcessTable {
     by_pid: HashMap<u32, Vec<Arc<Process>>>,
+    // Reverse tree edges for non-direct matches. Weak references don't pin history.
+    children: HashMap<u32, Vec<Weak<Process>>>,
     filter: Filter,
     enrich: Sender<Arc<Process>>,
 }
@@ -125,13 +140,13 @@ impl ProcessTable {
     pub fn new(filter: Filter, enrich: Sender<Arc<Process>>) -> Self {
         ProcessTable {
             by_pid: HashMap::with_capacity(1024),
+            children: HashMap::new(),
             filter,
             enrich,
         }
     }
 
-    /// Bulk-load the startup snapshot. Sorting by creation time guarantees every parent is
-    /// inserted before its children, so `--tree` inheritance resolves in a single pass.
+    /// Usually parents come first. Reverse edges handle ties and late ETW starts.
     pub fn load_snapshot(&mut self, mut snap: Vec<SnapEntry>) {
         snap.sort_by_key(|e| e.create_time);
         for e in snap {
@@ -169,11 +184,20 @@ impl ProcessTable {
 
     pub fn insert(&mut self, seed: Seed) -> Arc<Process> {
         let mut exit_time = seed.exit_time;
-        if let Some(gens) = self.by_pid.get(&seed.pid) {
-            for g in gens.iter().filter(|g| !g.placeholder) {
+        if let Some(gens) = self.by_pid.get_mut(&seed.pid) {
+            for (index, g) in gens.iter().enumerate().filter(|(_, g)| !g.placeholder) {
                 match g.create_time.cmp(&seed.create_time) {
                     std::cmp::Ordering::Less => g.mark_exited(seed.create_time),
                     std::cmp::Ordering::Equal => {
+                        if g.attribution == Attribution::Exited
+                            && seed.attribution == Attribution::Exact
+                        {
+                            // Replace only the table entry. Published records and their
+                            // closing tails retain the original Arc, key and confidence.
+                            exit_time = g.exit_time().or(exit_time);
+                            gens.remove(index);
+                            break;
+                        }
                         if let Some(t) = exit_time {
                             g.mark_exited(t);
                         }
@@ -194,11 +218,19 @@ impl ProcessTable {
         let name_lc = seed.name.to_lowercase();
         let path_lc = seed.path.to_lowercase();
         // netattrib never reports itself (its own PTR lookups would only add noise).
-        let included = seed.pid != std::process::id()
-            && (self
+        let reportable = seed.pid != std::process::id();
+        let direct = reportable
+            && self
                 .filter
-                .matches(seed.pid, seed.create_time, &name_lc, &path_lc)
-                || (self.filter.tree && self.parent_included(seed.ppid, seed.create_time)));
+                .matches(seed.pid, seed.create_time, &name_lc, &path_lc);
+        let dependent = reportable
+            && !direct
+            && self.filter.tree
+            && seed.ppid != 0
+            && seed.ppid != seed.pid
+            && seed.create_time != 0;
+        let included =
+            direct || (dependent && self.parent_included(seed.ppid, seed.pid, seed.create_time));
         let key = if path_lc.is_empty() { name_lc } else { path_lc };
         let p = Arc::new(Process {
             pid: seed.pid,
@@ -209,7 +241,7 @@ impl ProcessTable {
             path: seed.path,
             key,
             session_id: seed.session_id,
-            included,
+            included: AtomicBool::new(included),
             attribution: seed.attribution,
             placeholder,
             user: OnceLock::new(),
@@ -222,6 +254,15 @@ impl ProcessTable {
         if included {
             let _ = self.enrich.send(p.clone());
         }
+        if dependent {
+            self.children
+                .entry(p.ppid)
+                .or_default()
+                .push(Arc::downgrade(&p));
+        }
+        if !placeholder {
+            self.refresh_children(&p);
+        }
         p
     }
 
@@ -233,21 +274,76 @@ impl ProcessTable {
             .cloned()
     }
 
-    fn parent_included(&self, ppid: u32, child_created: FileTime) -> bool {
-        // The parent must predate the child, otherwise the PPID was recycled.
-        self.by_pid
-            .get(&ppid)
-            .and_then(|gens| {
-                gens.iter()
-                    .rev()
-                    .find(|g| !g.placeholder && g.create_time <= child_created)
-            })
-            .is_some_and(|g| g.included)
+    fn parent_included(&self, ppid: u32, pid: u32, created: FileTime) -> bool {
+        self.generation_at(ppid, created)
+            .is_some_and(|parent| parent.could_parent(pid, created) && parent.included())
+    }
+
+    /// A late start can settle a whole subtree. Only propagate changes, so even
+    /// cyclic equal-time PPIDs terminate. Direct matches never depend on an edge.
+    fn refresh_children(&self, parent: &Arc<Process>) {
+        if !self.children.contains_key(&parent.pid) {
+            return;
+        }
+        let mut work = vec![parent.clone()];
+        while let Some(p) = work.pop() {
+            let Some(edges) = self.children.get(&p.pid) else {
+                continue;
+            };
+            for child in edges.iter().filter_map(Weak::upgrade) {
+                if child.create_time < p.create_time {
+                    continue;
+                }
+                let included = self.parent_included(child.ppid, child.pid, child.create_time);
+                if child.included.swap(included, Ordering::Relaxed) != included {
+                    if included {
+                        let _ = self.enrich.send(child.clone());
+                    }
+                    work.push(child);
+                }
+            }
+        }
+    }
+
+    /// Don't buffer traffic for a definitively excluded chain. Walk only
+    /// non-matches; bound the walk in case equal creation times form a cycle.
+    pub fn awaiting_start<'a>(&'a self, mut p: &'a Process) -> bool {
+        for _ in 0..=self.by_pid.len() {
+            if p.included() || p.placeholder || p.pid == std::process::id() {
+                return false;
+            }
+            if p.attribution == Attribution::Exited {
+                return true;
+            }
+            if !self.filter.tree || p.ppid == 0 || p.ppid == p.pid || p.create_time == 0 {
+                return false;
+            }
+            let Some(parent) = self.generation_at(p.ppid, p.create_time) else {
+                return true;
+            };
+            if !parent.could_parent(p.pid, p.create_time) {
+                return true;
+            }
+            p = parent;
+        }
+        false
+    }
+
+    /// A different PID's start can settle a tree edge, but must not release
+    /// queued events against a short stop-only name before the full start.
+    pub fn ready_after_start(&self, pid: u32, ts: FileTime) -> bool {
+        self.lookup(pid, ts)
+            .is_some_and(|p| p.attribution != Attribution::Exited && !self.awaiting_start(&p))
+    }
+
+    pub fn tree(&self) -> bool {
+        self.filter.tree
     }
 
     pub fn on_exit(&mut self, pid: u32, create_time: FileTime, ts: FileTime, short_name: &str) {
         if let Some(p) = self.find_exact(pid, create_time) {
             p.mark_exited(ts);
+            self.refresh_children(&p);
             return;
         }
         // Started before monitoring and missed by the snapshot race: record what the stop
@@ -287,7 +383,7 @@ impl ProcessTable {
             .is_some_and(|exit| ts >= exit && ts - exit <= EXIT_GRACE)
             && self
                 .generation_at(bound.pid, ts)
-                .is_some_and(|g| Arc::ptr_eq(g, bound))
+                .is_some_and(|g| !bound.placeholder && g.create_time == bound.create_time)
     }
 
     /// Insertion may deduplicate to an already exited generation, or retire the
@@ -316,7 +412,11 @@ impl ProcessTable {
                     };
                     let ppid = source::snapshot()
                         .ok()
-                        .and_then(|s| s.into_iter().find(|e| e.pid == pid).map(|e| e.ppid))
+                        .and_then(|s| {
+                            s.into_iter()
+                                .find(|e| e.pid == pid && e.create_time == ct)
+                                .map(|e| e.ppid)
+                        })
                         .unwrap_or(0);
                     return self.bind_inferred(
                         Seed {
@@ -379,6 +479,10 @@ impl ProcessTable {
                 None => true,
             });
             !gens.is_empty()
+        });
+        self.children.retain(|_, edges| {
+            edges.retain(|child| child.strong_count() != 0);
+            !edges.is_empty()
         });
     }
 
@@ -488,7 +592,7 @@ mod tests {
             let p = t.insert(seed_from_snapshot(&entry(expected)));
             assert_eq!(source::PID_CALLS.get(), 0);
             assert_eq!(
-                (&*p.name, &*p.path, &*p.key, p.included),
+                (&*p.name, &*p.path, &*p.key, p.included()),
                 ("A.exe", "", "a.exe", false)
             );
         }
@@ -598,14 +702,14 @@ mod tests {
         let f = Filter::new(&["winword.exe".into()], &[], &[], true);
         let mut t = ProcessTable::new(f, tx);
         let parent = t.insert(seed(10, 100, "winword.exe"));
-        assert!(parent.included);
+        assert!(parent.included());
         let mut child = seed(11, 200, "splwow64.exe");
         child.ppid = 10;
-        assert!(t.insert(child).included);
+        assert!(t.insert(child).included());
         // A process claiming PPID 10 but created *before* winword (recycled PPID) is not a child.
         let mut impostor = seed(12, 50, "other.exe");
         impostor.ppid = 10;
-        assert!(!t.insert(impostor).included);
+        assert!(!t.insert(impostor).included());
     }
 
     #[test]

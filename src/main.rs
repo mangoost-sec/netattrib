@@ -255,11 +255,12 @@ impl Capture {
         enricher: &Enricher,
         poll_ms: u64,
         inspect_binds: bool,
+        tcp_data: bool,
     ) -> Result<(), String> {
         if let Some(session) = &self.session {
             let ctx = Arc::new(etw::Consumer {
+                tcp_data,
                 engine: engine.clone(),
-                dns: enricher.dns.clone(),
             });
             self.consumer = Some(etw::start_consumer(session, ctx)?);
         }
@@ -545,7 +546,13 @@ fn run(cli: Cli) -> Result<(), String> {
         ));
     }
 
-    let startup = capture.start_workers(engine.clone(), &enricher, poll_ms, cli.listening || gui);
+    let startup = capture.start_workers(
+        engine.clone(),
+        &enricher,
+        poll_ms,
+        cli.listening || gui,
+        !cli.no_bytes,
+    );
     let deadline = cli
         .duration
         .map(|s| Instant::now() + Duration::from_secs(s));
@@ -679,6 +686,20 @@ fn finish_output(
     let dropped = c.dropped.load(Ordering::Relaxed);
     let accepted = c.accepted.load(Ordering::Relaxed);
     let unattributed = c.unattributed.load(Ordering::Relaxed);
+    for (label, counter) in [
+        ("process snapshot failures", &c.snapshot_failures),
+        ("unsupported network descriptors", &c.rejected_descriptors),
+        ("short v0 network payloads", &c.short_network_records),
+        ("DNS decode failures", &c.dns_decode_failures),
+        ("unavailable ANSI stop names", &c.stop_name_failures),
+        ("unresolved DNS completions", &c.dns_unresolved),
+        ("pending DNS overflows", &c.dns_overflow),
+    ] {
+        let count = counter.load(Ordering::Relaxed);
+        if count != 0 {
+            note(format!("warning: {label}: {count}"));
+        }
+    }
     drop(engine);
     if let Some(feed) = gui_feed {
         result = combine(result, feed.join());
@@ -710,6 +731,8 @@ fn poll_loop(
     let mut last_snapshot = Instant::now();
     let mut snapper = process::query::Snapshotter::default();
     let mut warned = false;
+    let mut retry_snapshot = false;
+    let mut udp_warned = [false; 2];
     let mut lost_seen = 0u64;
     let mut degraded_until: Option<Instant> = None;
     while !console::stop_requested() {
@@ -722,24 +745,49 @@ fn poll_loop(
         }
         let t1 = util::now();
         let tcp_ok = iph.tcp(&mut tcp);
-        if inspect_binds && iph.udp(&mut udp).is_err() {
-            udp.clear();
+        let mut status = aggregate::PollStatus::default();
+        if inspect_binds {
+            let [v4, v6] = iph.udp(&mut udp);
+            status.udp4_error = v4.err();
+            status.udp6_error = v6.err();
+            for (i, (family, read)) in [(4, v4), (6, v6)].into_iter().enumerate() {
+                if let Err(code) = read {
+                    if !udp_warned[i] {
+                        note(format!("warning: GetExtendedUdpTable IPv{family} failed (error {code}); keeping previous bindings"));
+                    }
+                }
+                udp_warned[i] = read.is_err();
+            }
         }
         // Snapshot *after* reading the tables: a PID whose current instance was created
         // after t1 cannot be the owner the table reported (PID reuse in between). It costs
         // milliseconds on busy hosts, so only when a new socket needs attributing (plus a
         // slow periodic refresh for exit bookkeeping).
         if !etw_on
-            && (engine.has_unknown_rows(&tcp, &udp)
+            && tcp_ok.is_ok()
+            && (retry_snapshot
+                || engine.has_unknown_rows(&tcp, &udp)
                 || last_snapshot.elapsed() >= Duration::from_secs(5))
         {
-            if let Ok(snap) = snapper.take() {
-                engine.on_process_snapshot(&snap, util::now());
-                last_snapshot = Instant::now();
+            match snapper.take() {
+                Ok(snap) => {
+                    engine.on_process_snapshot(&snap, util::now());
+                    last_snapshot = Instant::now();
+                    retry_snapshot = false;
+                }
+                Err(err) => {
+                    if !retry_snapshot {
+                        note(format!(
+                            "warning: process snapshot failed: {err}; deferring poll and retrying"
+                        ));
+                    }
+                    status.snapshot_failed = true;
+                    retry_snapshot = true;
+                }
             }
         }
         match tcp_ok {
-            Ok(()) => engine.on_poll(&tcp, &udp, t1),
+            Ok(()) => engine.on_poll(&tcp, &udp, t1, status),
             Err(e) if !warned => {
                 warned = true;
                 note(format!("warning: GetExtendedTcpTable failed (error {})", e));
@@ -777,7 +825,9 @@ fn poll_loop(
         }
         // Housekeeping (confirmation windows, UDP idle, pending attribution) must run at
         // least once a second even when table polls are infrequent.
-        let poll_period = Duration::from_millis(if degraded_until.is_some() {
+        let poll_period = Duration::from_millis(if retry_snapshot {
+            poll_ms.min(250)
+        } else if degraded_until.is_some() {
             poll_ms.min(DEGRADED_POLL_MS)
         } else {
             poll_ms
