@@ -63,6 +63,13 @@ impl ServiceMap {
     }
 }
 
+struct Manager(windows_sys::Win32::System::Services::SC_HANDLE);
+impl Drop for Manager {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
 fn enumerate() -> Option<HashMap<u32, Hosted>> {
     let scm = unsafe {
         OpenSCManagerW(
@@ -74,29 +81,46 @@ fn enumerate() -> Option<HashMap<u32, Hosted>> {
     if scm.is_null() {
         return None;
     }
-    let mut buf: Vec<u64> = vec![0; 32 * 1024];
-    let mut by_pid: HashMap<u32, Vec<String>> = HashMap::new();
-    let mut resume = 0u32;
-    loop {
-        let (mut needed, mut count) = (0u32, 0u32);
+    let scm = Manager(scm);
+    pages(|buf, resume| {
+        let (mut needed, mut count) = (0, 0);
         let ok = unsafe {
             EnumServicesStatusExW(
-                scm,
+                scm.0,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_ACTIVE,
-                buf.as_mut_ptr() as *mut u8,
-                (buf.len() * 8) as u32,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(buf) as u32,
                 &mut needed,
                 &mut count,
-                &mut resume,
+                resume,
                 std::ptr::null(),
             )
         };
-        let more =
-            ok == 0 && crate::win::last_error() == windows_sys::Win32::Foundation::ERROR_MORE_DATA;
-        if ok == 0 && !more {
-            break;
+        (if ok == 0 { crate::win::last_error() } else { 0 }, count)
+    })
+}
+fn pages(mut page: impl FnMut(&mut [u64], &mut u32) -> (u32, u32)) -> Option<HashMap<u32, Hosted>> {
+    let mut buf: Vec<u64> = vec![0; 32 * 1024];
+    let mut by_pid: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut resume = 0u32;
+    // 256 KiB is the API maximum. Resume handles are opaque; reject cycles.
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if seen.len() >= 64 || !seen.insert(resume) {
+            return None;
+        }
+        buf.fill(u64::MAX);
+        let (error, count) = page(&mut buf, &mut resume);
+        let more = error == windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+        let bytes = buf.len() * 8;
+        if error != 0 && !more
+            || count == 0
+            || count as usize > bytes / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>()
+            || (more && seen.contains(&resume))
+        {
+            return None;
         }
         let entries = unsafe {
             std::slice::from_raw_parts(
@@ -107,23 +131,20 @@ fn enumerate() -> Option<HashMap<u32, Hosted>> {
         for e in entries {
             let pid = e.ServiceStatusProcess.dwProcessId;
             if pid != 0 {
-                by_pid
-                    .entry(pid)
-                    .or_default()
-                    .push(unsafe { from_wide_ptr(e.lpServiceName) });
+                let start = (e.lpServiceName as usize).checked_sub(buf.as_ptr() as usize)?;
+                if start < std::mem::size_of_val(entries) || !start.is_multiple_of(2) {
+                    return None;
+                }
+                let units = bytes.checked_sub(start)? / 2;
+                let name =
+                    unsafe { from_wide_ptr(buf.as_ptr().cast::<u16>().add(start / 2), units) }?;
+                by_pid.entry(pid).or_default().push(name);
             }
         }
         if !more {
             break;
         }
-        if count == 0 {
-            if (needed as usize) <= buf.len() * 8 {
-                break;
-            }
-            buf.resize(needed as usize / 8 + 1, 0);
-        }
     }
-    unsafe { CloseServiceHandle(scm) };
     Some(
         by_pid
             .into_iter()
@@ -184,5 +205,42 @@ fn pr2a_cli_service_label_requires_instance_spanning_sample() {
             exit_time: exit,
         });
         assert_eq!(enr.services(&p).as_deref(), expected);
+    }
+}
+
+#[test]
+fn pr2b_incomplete_scm_page_is_not_a_sample() {
+    for (code, count) in [(5, 0), (234, 0), (234, 1)] {
+        let mut calls = 0;
+        let sample = pages(|_, _| {
+            calls += 1;
+            if calls == 1 {
+                (code, count)
+            } else {
+                (0, 0)
+            }
+        });
+        assert!(sample.is_none());
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
+fn pr2b_scm_bounds_count_and_terminator() {
+    assert!(pages(|_, _| (0, u32::MAX)).is_none());
+    for terminated in [false, true] {
+        let got = pages(|buf, _| {
+            let base = buf.as_mut_ptr();
+            let name = unsafe { base.add(buf.len() - 1).cast::<u16>() };
+            unsafe {
+                (*base.cast::<ENUM_SERVICE_STATUS_PROCESSW>()).lpServiceName = name;
+                *name = 65;
+                if terminated {
+                    *name.add(1) = 0;
+                }
+            }
+            (0, 1)
+        });
+        assert_eq!(got.is_some(), terminated);
     }
 }

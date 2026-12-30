@@ -172,11 +172,11 @@ struct Cli {
     no_states: bool,
 
     /// Close UDP flows after this many idle seconds.
-    #[arg(long = "udp-idle", value_name = "SECS", default_value_t = 60)]
+    #[arg(long = "udp-idle", value_name = "SECS", default_value_t = 60, value_parser=seconds)]
     udp_idle: u64,
 
     /// Stop after SECS seconds.
-    #[arg(long, value_name = "SECS")]
+    #[arg(long, value_name = "SECS",value_parser=seconds)]
     duration: Option<u64>,
 
     /// Mode B refresh / export interval in ms.
@@ -321,7 +321,24 @@ fn reserve_outputs(cli: &Cli) -> Result<Reservations, String> {
         .map_err(|e| format!("output destinations: {e}"))
 }
 
+fn seconds(input: &str) -> Result<u64, String> {
+    let secs = input.parse::<u64>().map_err(|e| e.to_string())?;
+    if secs.checked_mul(TICKS_PER_SEC).is_none()
+        || Instant::now()
+            .checked_add(Duration::from_secs(secs))
+            .is_none()
+    {
+        return Err("timeout out of range".into());
+    }
+    Ok(secs)
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    let udp_idle = cli
+        .udp_idle
+        .max(1)
+        .checked_mul(TICKS_PER_SEC)
+        .ok_or("--udp-idle out of range")?;
     // Check names and existing file identities before any capture or sink opens.
     let mut reserved = reserve_outputs(&cli)?;
     let format = if cli.json_lines {
@@ -522,7 +539,7 @@ fn run(cli: Cli) -> Result<(), String> {
         include_loopback,
         listening: cli.listening,
         inspect_binds: gui,
-        udp_idle: cli.udp_idle.max(1) * TICKS_PER_SEC,
+        udp_idle,
         poll_interval: poll_ms * TICKS_PER_MS,
         states: !cli.no_states,
         dns_events: cli.dns_events,
@@ -555,7 +572,14 @@ fn run(cli: Cli) -> Result<(), String> {
     );
     let deadline = cli
         .duration
-        .map(|s| Instant::now() + Duration::from_secs(s));
+        .map(|s| {
+            Instant::now()
+                .checked_add(Duration::from_secs(s))
+                .ok_or_else(|| "--duration out of range".to_string())
+        })
+        .transpose();
+    let startup = startup.and_then(|_| deadline.as_ref().map(|_| ()).map_err(Clone::clone));
+    let deadline = deadline.ok().flatten();
     let timed_out = || deadline.is_some_and(|d| Instant::now() >= d);
     let sort: SortKey = cli.sort.into();
     let mut csv_header = true;
@@ -997,5 +1021,15 @@ fn run_group_export(
         if emit_aggregates(&snap, "aggregate", now, format, dest, enricher, csv_header).is_err() {
             break;
         }
+    }
+}
+
+#[test]
+fn pr2b_unrepresentable_times_rejected_at_parse() {
+    for flag in ["--udp-idle", "--duration"] {
+        assert!(
+            Cli::try_parse_from(["netattrib", flag, "18446744073709551615"]).is_err(),
+            "{flag}"
+        );
     }
 }

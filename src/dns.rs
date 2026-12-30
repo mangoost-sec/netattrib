@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinSock::{
-    GetNameInfoW, WSAStartup, NI_NAMEREQD, SOCKADDR, WSADATA,
+    GetNameInfoW, WSACleanup, WSAStartup, NI_NAMEREQD, SOCKADDR, WSADATA,
 };
 
 use crate::console::capture_lock;
@@ -73,7 +73,18 @@ pub struct Dns {
 
 impl Dns {
     pub fn new(rdns: bool, workers: usize) -> Arc<Self> {
-        let (queue, rx) = if rdns {
+        Self::with_startup(rdns, workers, winsock_init)
+    }
+    fn with_startup(rdns: bool, workers: usize, start: impl FnOnce() -> i32) -> Arc<Self> {
+        let winsock = rdns.then(start).and_then(|code| {
+            if code == 0 {
+                Some(Arc::new(Winsock))
+            } else {
+                crate::note(format!("warning: WSAStartup failed ({code}); PTR disabled"));
+                None
+            }
+        });
+        let (queue, rx) = if winsock.is_some() {
             let (tx, rx) = sync_channel::<IpAddr>(QUEUE_DEPTH);
             (Some(tx), Some(rx))
         } else {
@@ -86,14 +97,14 @@ impl Dns {
             queue,
             stats: DnsStats::default(),
         });
-        if let Some(rx) = rx {
-            winsock_init();
+        if let (Some(rx), Some(winsock)) = (rx, winsock) {
             let rx = Arc::new(Mutex::new(rx));
             for i in 0..workers.max(1) {
+                let guard = winsock.clone();
                 let (dns, rx) = (Arc::downgrade(&dns), rx.clone());
                 std::thread::Builder::new()
                     .name(format!("rdns-{}", i))
-                    .spawn(move || ptr_worker(dns, rx))
+                    .spawn(move || ptr_worker(dns, rx, guard))
                     .expect("spawn rdns worker");
             }
         }
@@ -228,7 +239,14 @@ fn evict<V>(map: &mut HashMap<IpAddr, V>, expires: impl Fn(&V) -> Instant) {
     }
 }
 
-fn ptr_worker(dns: std::sync::Weak<Dns>, rx: Arc<Mutex<Receiver<IpAddr>>>) {
+struct Winsock;
+impl Drop for Winsock {
+    fn drop(&mut self) {
+        unsafe { WSACleanup() };
+    }
+}
+
+fn ptr_worker(dns: std::sync::Weak<Dns>, rx: Arc<Mutex<Receiver<IpAddr>>>, _winsock: Arc<Winsock>) {
     loop {
         let ip = match rx.lock().unwrap().recv() {
             Ok(ip) => ip,
@@ -244,9 +262,9 @@ fn ptr_worker(dns: std::sync::Weak<Dns>, rx: Arc<Mutex<Receiver<IpAddr>>>) {
     }
 }
 
-fn winsock_init() {
+fn winsock_init() -> i32 {
     let mut data: WSADATA = unsafe { std::mem::zeroed() };
-    unsafe { WSAStartup(0x0202, &mut data) };
+    unsafe { WSAStartup(0x0202, &mut data) }
 }
 
 /// SOCKADDR_IN6-sized, suitably aligned storage for either address family.
@@ -335,7 +353,8 @@ mod tests {
 
     #[test]
     fn localhost_ptr() {
-        winsock_init();
+        assert_eq!(winsock_init(), 0);
+        let _guard = Winsock;
         // Loopback always reverse-resolves to the local host name; just ensure no crash.
         let _ = reverse_lookup("127.0.0.1".parse().unwrap());
     }
@@ -351,4 +370,9 @@ mod tests {
         dns.observe_answer(42, "example.org", &["192.0.2.1".parse().unwrap()]);
         assert!(crate::console::stop_requested() && crate::console::capture_failed());
     }
+}
+
+#[test]
+fn pr2b_failed_winsock_disables_ptr() {
+    assert!(Dns::with_startup(true, 1, || 10091).queue.is_none());
 }

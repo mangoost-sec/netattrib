@@ -88,23 +88,30 @@ pub struct Snapshotter {
 
 impl Snapshotter {
     pub fn take(&mut self) -> std::io::Result<Vec<SnapEntry>> {
+        self.take_with(|p, bytes, needed| unsafe {
+            NtQuerySystemInformation(SystemProcessInformation, p, bytes, needed)
+        })
+    }
+    fn take_with(
+        &mut self,
+        mut query: impl FnMut(*mut core::ffi::c_void, u32, &mut u32) -> i32,
+    ) -> std::io::Result<Vec<SnapEntry>> {
         if self.buf.is_empty() {
             self.buf.resize(64 * 1024, 0);
         }
-        loop {
+        for _ in 0..8 {
             let bytes = (self.buf.len() * 8).min(u32::MAX as usize) as u32;
             let mut needed = 0u32;
-            let st = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessInformation,
-                    self.buf.as_mut_ptr() as *mut _,
-                    bytes,
-                    &mut needed,
-                )
-            };
+            let st = query(self.buf.as_mut_ptr().cast(), bytes, &mut needed);
             if st == STATUS_INFO_LENGTH_MISMATCH {
                 // Headroom for processes/threads created before the retry.
-                self.buf.resize((needed as usize * 5 / 4) / 8 + 1, 0);
+                let Some(target) = needed
+                    .checked_add(needed / 4)
+                    .filter(|&n| needed > bytes && n <= 256 * 1024 * 1024)
+                else {
+                    return Err(std::io::Error::other("invalid process snapshot growth"));
+                };
+                self.buf.resize((target as usize).div_ceil(8), 0);
                 continue;
             }
             if st != 0 {
@@ -115,6 +122,7 @@ impl Snapshotter {
             }
             return parse_snapshot(&self.buf, needed as usize);
         }
+        Err(std::io::Error::other("process snapshot retry limit"))
     }
 }
 
@@ -156,7 +164,8 @@ fn parse_snapshot(buf: &[u64], used: usize) -> std::io::Result<Vec<SnapEntry>> {
             if info.image_name.length > info.image_name.maximum_length
                 || !bytes.is_multiple_of(2)
                 || !start.is_multiple_of(2)
-                || used.saturating_sub(start) < bytes
+                || !info.image_name.maximum_length.is_multiple_of(2)
+                || used.saturating_sub(start) < info.image_name.maximum_length as usize
             {
                 return Err(incomplete());
             }
@@ -206,11 +215,21 @@ pub fn image_path_win32(h: &Handle) -> Option<String> {
     {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    Some(String::from_utf16_lossy(buf.get(..len as usize)?))
 }
 
 /// NT image path for any live PID, no handle required.
 pub fn image_path_nt(pid: u32) -> Option<String> {
+    image_with(pid, |info| unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            std::ptr::from_mut(info).cast(),
+            std::mem::size_of::<SystemProcessIdInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    })
+}
+fn image_with(pid: u32, mut query: impl FnMut(&mut SystemProcessIdInfo) -> i32) -> Option<String> {
     let mut cap: usize = 1024;
     for _ in 0..2 {
         let mut buf = vec![0u16; cap];
@@ -222,24 +241,27 @@ pub fn image_path_nt(pid: u32) -> Option<String> {
                 buffer: buf.as_mut_ptr(),
             },
         };
-        let st = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PROCESS_ID_INFORMATION,
-                &mut info as *mut _ as *mut _,
-                std::mem::size_of::<SystemProcessIdInfo>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if st == STATUS_INFO_LENGTH_MISMATCH && (info.image_name.maximum_length as usize) / 2 > cap
-        {
-            cap = info.image_name.maximum_length as usize / 2 + 1;
+        let st = query(&mut info);
+        let image = info.image_name;
+        if !image.maximum_length.is_multiple_of(2) {
+            return None;
+        }
+        let required = usize::from(image.maximum_length) / 2;
+        if st == STATUS_INFO_LENGTH_MISMATCH && required > cap {
+            cap = required;
             continue;
         }
-        if st < 0 || info.image_name.length == 0 {
+        if st < 0
+            || image.length == 0
+            || !image.length.is_multiple_of(2)
+            || image.length > image.maximum_length
+            || required > cap
+            || image.buffer != buf.as_mut_ptr()
+        {
             return None;
         }
         return Some(String::from_utf16_lossy(
-            &buf[..info.image_name.length as usize / 2],
+            buf.get(..usize::from(image.length) / 2)?,
         ));
     }
     None
@@ -292,8 +314,15 @@ pub fn token_user(
     if unsafe { ConvertSidToStringSidW(psid, &mut sid_str) } == 0 {
         return None;
     }
-    let sid = unsafe { crate::util::from_wide_ptr(sid_str) };
+    // ConvertSidToStringSidW owns a separate LocalAlloc string, not part of buf.
+    let sid = unsafe {
+        crate::util::from_wide_ptr(
+            sid_str,
+            windows_sys::Win32::System::Memory::LocalSize(sid_str.cast()) / 2,
+        )
+    };
     unsafe { LocalFree(sid_str as *mut _) };
+    let sid = sid?;
     let account = account_cache
         .entry(sid.clone())
         .or_insert_with(|| lookup_account(psid))
@@ -383,7 +412,16 @@ fn map_device(nt: &str, map: &DeviceMap) -> Option<String> {
 /// Converts kernel image paths into user-facing DOS paths.
 pub fn normalize_nt_path(nt: &str) -> String {
     if let Some(rest) = nt.strip_prefix("\\??\\") {
-        return rest.to_string();
+        if rest
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("UNC\\"))
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if std::path::Path::new(rest).is_absolute() {
+            return rest.to_string();
+        }
+        return format!(r"\\?\{rest}");
     }
     let starts = |prefix: &str| {
         nt.get(..prefix.len())
@@ -517,4 +555,65 @@ mod bench {
             rows.len()
         );
     }
+}
+
+#[test]
+fn pr2b_nt_retry_progress() {
+    for need in [0, 8, 524288] {
+        let mut calls = 0;
+        let result = Snapshotter::default().take_with(|_, _, n| {
+            calls += 1;
+            *n = need;
+            if calls == 1 {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else {
+                -1
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+}
+#[test]
+fn pr2b_maximum_even_nt_image_and_invalid_length() {
+    let mut calls = 0;
+    image_with(5, |i| {
+        calls += 1;
+        if calls == 1 {
+            i.image_name.maximum_length = 65534;
+            STATUS_INFO_LENGTH_MISMATCH
+        } else {
+            assert_eq!(i.image_name.maximum_length, 65534);
+            -1
+        }
+    });
+    assert_eq!(calls, 2);
+    for len in [3, 2050] {
+        assert!(image_with(5, |i| {
+            i.image_name.length = len;
+            0
+        })
+        .is_none());
+    }
+}
+#[test]
+fn pr2b_name_storage_within_returned_snapshot() {
+    let mut buf = [0u64; 32];
+    let base = buf.as_mut_ptr();
+    let info = unsafe { &mut *base.cast::<SystemProcessInfo>() };
+    info.image_name = UnicodeString {
+        length: 2,
+        maximum_length: 8,
+        buffer: base.wrapping_add(20).cast(),
+    };
+    assert!(parse_snapshot(&buf, 162).is_err());
+    assert!(parse_snapshot(&buf, 168).is_ok());
+}
+#[test]
+fn pr2b_unc_is_absolute() {
+    assert_eq!(
+        normalize_nt_path(r"\??\UNC\server\share\app.exe"),
+        r"\\server\share\app.exe"
+    );
+    assert!(std::path::Path::new(&normalize_nt_path(r"\??\Volume{abc}\app.exe")).is_absolute());
 }

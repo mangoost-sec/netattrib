@@ -73,7 +73,7 @@ fn cached<T: Clone>(
     cache: &mut FileCache<Option<T>>,
     compute: impl FnOnce(&str) -> Option<T>,
 ) -> Option<T> {
-    if p.path.is_empty() {
+    if !std::path::Path::new(&p.path).is_absolute() {
         return None;
     }
     let meta = std::fs::metadata(&p.path).ok()?;
@@ -104,4 +104,21 @@ fn resolve_user(p: &Process, accounts: &mut HashMap<String, Option<String>>) -> 
         return None;
     }
     query::token_user(&h, accounts)
+}
+
+#[test]
+fn pr2b_no_cwd_image_enrichment() {
+    use super::{ProcessTable, Seed};
+    let mut t = ProcessTable::new(Default::default(), channel().0);
+    let p = t.insert(Seed {
+        pid: 42,
+        ppid: 0,
+        create_time: 1,
+        session_id: 0,
+        name: "app.exe".into(),
+        path: "Cargo.toml".into(),
+        attribution: crate::model::Attribution::Exact,
+        exit_time: None,
+    });
+    assert_eq!(cached(&p, &mut HashMap::new(), |_| Some(1)), None);
 }

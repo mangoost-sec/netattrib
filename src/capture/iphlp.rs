@@ -43,6 +43,14 @@ fn port(dw: u32) -> u16 {
     u16::from_be(dw as u16)
 }
 
+/// # Safety
+/// Row must be a nonempty native PID table row valid for every bit pattern.
+unsafe trait PidRow: Copy {}
+unsafe impl PidRow for MIB_TCPROW_OWNER_PID {}
+unsafe impl PidRow for MIB_TCP6ROW_OWNER_PID {}
+unsafe impl PidRow for MIB_UDPROW_OWNER_PID {}
+unsafe impl PidRow for MIB_UDP6ROW_OWNER_PID {}
+
 impl IpHelper {
     fn fetch(
         &mut self,
@@ -65,21 +73,27 @@ impl IpHelper {
         Err(ERROR_INSUFFICIENT_BUFFER)
     }
 
-    fn rows<T: Copy>(&self) -> impl Iterator<Item = T> + '_ {
+    fn rows<T: PidRow>(&self, size: usize) -> Result<impl Iterator<Item = T> + '_, u32> {
+        if !(4..=self.buf.len() * 8).contains(&size) {
+            return Err(ERROR_INVALID_DATA);
+        }
         let base = self.buf.as_ptr() as *const u8;
         let n = unsafe { std::ptr::read_unaligned(base as *const u32) } as usize;
-        let max = (self.buf.len() * 8 - 4) / std::mem::size_of::<T>();
-        (0..n.min(max)).map(move |i| unsafe {
+        let max = (size - 4) / std::mem::size_of::<T>();
+        if n > max {
+            return Err(ERROR_INVALID_DATA);
+        }
+        Ok((0..n).map(move |i| unsafe {
             std::ptr::read_unaligned(base.add(4 + i * std::mem::size_of::<T>()) as *const T)
-        })
+        }))
     }
 
     pub fn tcp(&mut self, out: &mut Vec<TcpRow>) -> Result<(), u32> {
         out.clear();
-        self.fetch(|p, s| unsafe {
+        let size = self.fetch(|p, s| unsafe {
             GetExtendedTcpTable(p, s, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
         })?;
-        out.extend(self.rows::<MIB_TCPROW_OWNER_PID>().map(|r| TcpRow {
+        out.extend(self.rows::<MIB_TCPROW_OWNER_PID>(size)?.map(|r| TcpRow {
             local: SocketAddr::from((
                 Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()),
                 port(r.dwLocalPort),
@@ -91,10 +105,10 @@ impl IpHelper {
             state: ConnState::from_mib(r.dwState),
             pid: r.dwOwningPid,
         }));
-        self.fetch(|p, s| unsafe {
+        let size = self.fetch(|p, s| unsafe {
             GetExtendedTcpTable(p, s, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
         })?;
-        out.extend(self.rows::<MIB_TCP6ROW_OWNER_PID>().map(|r| TcpRow {
+        out.extend(self.rows::<MIB_TCP6ROW_OWNER_PID>(size)?.map(|r| TcpRow {
             local: canonical(SocketAddr::from((
                 Ipv6Addr::from(r.ucLocalAddr),
                 port(r.dwLocalPort),
@@ -140,10 +154,10 @@ impl IpHelper {
     }
 
     fn udp4(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {
-        self.fetch(|p, s| unsafe {
+        let size = self.fetch(|p, s| unsafe {
             GetExtendedUdpTable(p, s, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)
         })?;
-        out.extend(self.rows::<MIB_UDPROW_OWNER_PID>().map(|r| UdpRow {
+        out.extend(self.rows::<MIB_UDPROW_OWNER_PID>(size)?.map(|r| UdpRow {
             local: SocketAddr::from((
                 Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()),
                 port(r.dwLocalPort),
@@ -154,10 +168,10 @@ impl IpHelper {
     }
 
     fn udp6(&mut self, out: &mut Vec<UdpRow>) -> Result<(), u32> {
-        self.fetch(|p, s| unsafe {
+        let size = self.fetch(|p, s| unsafe {
             GetExtendedUdpTable(p, s, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)
         })?;
-        out.extend(self.rows::<MIB_UDP6ROW_OWNER_PID>().map(|r| UdpRow {
+        out.extend(self.rows::<MIB_UDP6ROW_OWNER_PID>(size)?.map(|r| UdpRow {
             // Keep the table family for expiry, even for mapped IPv4 addresses.
             local: SocketAddr::from((Ipv6Addr::from(r.ucLocalAddr), port(r.dwLocalPort))),
             pid: r.dwOwningPid,
@@ -197,4 +211,13 @@ mod tests {
             .iter()
             .any(|r| r.local.port() == port && r.pid == std::process::id()));
     }
+}
+
+#[test]
+fn pr2b_table_extent_not_capacity() {
+    let mut h = IpHelper { buf: vec![0; 30] };
+    h.buf[0] = 2;
+    assert!(h.rows::<MIB_TCPROW_OWNER_PID>(28).is_err());
+    assert!(h.rows::<MIB_TCPROW_OWNER_PID>(52).is_ok());
+    assert!(h.rows::<MIB_TCPROW_OWNER_PID>(241).is_err());
 }

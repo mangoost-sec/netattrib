@@ -24,7 +24,8 @@ use std::thread::JoinHandle;
 use windows_sys::core::{w, GUID, PCWSTR};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_CTX_CLOSE_PENDING,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
+    ERROR_WMI_INSTANCE_NOT_FOUND,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 #[cfg(not(test))]
@@ -210,10 +211,20 @@ impl Props {
     }
 
     fn logger_name(&self) -> Option<String> {
-        if self.header.LoggerNameOffset as usize != std::mem::offset_of!(Self, logger) {
+        // Accept only the aligned inline logger field we supplied. Never base a
+        // pointer on an offset written back by the provider.
+        let start = std::mem::offset_of!(Self, logger);
+        let bytes = self.header.Wnode.BufferSize as usize;
+        let next = self.header.LogFileNameOffset as usize;
+        if self.header.LoggerNameOffset as usize != start
+            || bytes > std::mem::size_of::<Self>()
+            || (next != 0 && (next > bytes || !next.is_multiple_of(2)))
+        {
             return None;
         }
-        let end = self.logger.iter().position(|&c| c == 0)?;
+        let limit = if next == 0 { bytes } else { next };
+        let units = (limit.checked_sub(start)? / 2).min(self.logger.len());
+        let end = self.logger[..units].iter().position(|&c| c == 0)?;
         String::from_utf16(&self.logger[..end]).ok()
     }
 }
@@ -449,6 +460,27 @@ pub fn cleanup_stale_sessions() -> Vec<String> {
     })
 }
 
+fn enumerate_traces() -> Result<Vec<Props>, u32> {
+    let mut capacity = 64u32;
+    for _ in 0..5 {
+        let mut storage: Vec<_> = (0..capacity).map(|_| Props::new()).collect();
+        let mut ptrs: Vec<_> = storage.iter_mut().map(Props::ptr).collect();
+        let mut count = 0;
+        match unsafe { QueryAllTracesW(ptrs.as_mut_ptr(), capacity, &mut count) } {
+            ERROR_SUCCESS if count <= capacity => {
+                storage.truncate(count as usize);
+                return Ok(storage);
+            }
+            ERROR_SUCCESS => return Err(windows_sys::Win32::Foundation::ERROR_INVALID_DATA),
+            ERROR_MORE_DATA if count <= 1024 && capacity < 1024 => {
+                capacity = count.max(capacity * 2).min(1024)
+            }
+            e => return Err(e),
+        }
+    }
+    Err(ERROR_MORE_DATA)
+}
+
 fn sweep(
     snap: std::io::Result<Vec<crate::process::query::SnapEntry>>,
     recheck: impl Fn(u32) -> Result<(), u32>,
@@ -458,16 +490,15 @@ fn sweep(
     if !snap.iter().any(|e| e.pid == 4) || !snap.iter().any(|e| e.pid == std::process::id()) {
         return Vec::new();
     }
-    const MAX: usize = 64;
-    let mut storage: Vec<Props> = (0..MAX).map(|_| Props::new()).collect();
-    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = storage.iter_mut().map(|p| p.ptr()).collect();
-    let mut count = 0u32;
-    let rc = unsafe { QueryAllTracesW(ptrs.as_mut_ptr(), MAX as u32, &mut count) };
-    if rc != ERROR_SUCCESS || count as usize > MAX {
-        return Vec::new();
-    }
+    let storage = match enumerate_traces() {
+        Ok(v) => v,
+        Err(e) => {
+            crate::note(format!("warning: QueryAllTraces failed (error {e})"));
+            return Vec::new();
+        }
+    };
     let mut stopped = Vec::new();
-    for p in storage.iter().take(count as usize) {
+    for p in &storage {
         let Some(name) = p.logger_name() else {
             continue;
         };
@@ -794,17 +825,26 @@ fn query_status(raw: Option<Vec<u8>>) -> Option<u32> {
 }
 
 unsafe fn tdh_u32(rec: &EVENT_RECORD, name: PCWSTR) -> Option<u32> {
-    let b = tdh_raw(rec, name)?;
-    Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    decode_u32(&tdh_raw(rec, name)?)
+}
+fn decode_u32(b: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(b.try_into().ok()?))
 }
 
 unsafe fn tdh_u64(rec: &EVENT_RECORD, name: PCWSTR) -> Option<u64> {
-    let b = tdh_raw(rec, name)?;
-    Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
+    decode_u64(&tdh_raw(rec, name)?)
+}
+fn decode_u64(b: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(b.try_into().ok()?))
 }
 
 unsafe fn tdh_wstr(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
-    let b = tdh_raw(rec, name)?;
+    decode_wstr(&tdh_raw(rec, name)?)
+}
+fn decode_wstr(b: &[u8]) -> Option<String> {
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
     let w: Vec<u16> = b
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))

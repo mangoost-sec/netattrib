@@ -99,16 +99,14 @@ pub fn from_wide(buf: &[u16]) -> String {
 /// Decodes a NUL-terminated UTF-16 string from a raw pointer.
 ///
 /// # Safety
-/// `p` must be null or point to a NUL-terminated UTF-16 string.
-pub unsafe fn from_wide_ptr(p: *const u16) -> String {
-    if p.is_null() {
-        return String::new();
+/// `p` must point to an aligned allocation of at least `limit` units, initialized
+/// through the first terminator (or the limit if there is none).
+pub unsafe fn from_wide_ptr(p: *const u16, limit: usize) -> Option<String> {
+    if p.is_null() || !p.is_aligned() {
+        return None;
     }
-    let mut len = 0usize;
-    while *p.add(len) != 0 {
-        len += 1;
-    }
-    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    let len = (0..limit).find(|&i| *p.add(i) == 0)?;
+    String::from_utf16(std::slice::from_raw_parts(p, len)).ok()
 }
 
 /// Case-insensitive wildcard matcher supporting `*` and `?`.

@@ -21,11 +21,11 @@ pub struct Holder {
 }
 
 pub fn file_path(input: &str) -> Option<&str> {
-    let path = input.trim();
+    let path = input.trim_matches([' ', '\t']);
     let path = path
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
-        .unwrap_or(path);
+        .unwrap_or(input);
     let parsed = Path::new(path);
     let file_prefix = matches!(
         parsed.components().next(),
@@ -192,4 +192,11 @@ mod tests {
             .iter()
             .any(|h| (h.pid, h.create_time) == (pid, create_time)));
     }
+}
+
+#[test]
+fn pr2b_native_trailing_space_is_filename_data() {
+    let path = "C:\\fin\u{a0}";
+    assert_eq!(file_path(path), Some(path));
+    assert_eq!(file_path(&format!("\"{path}\"")), Some(path));
 }

@@ -14,12 +14,21 @@ static CLOSE: AtomicU32 = AtomicU32::new(0);
 static STOPS: AtomicU32 = AtomicU32::new(0);
 static CLOSES: AtomicU32 = AtomicU32::new(0);
 static STOP_HANDLE: AtomicU64 = AtomicU64::new(0);
+static REQUIRED: AtomicU32 = AtomicU32::new(0);
 static ENUMERATED: AtomicU32 = AtomicU32::new(0);
 
 fn setup() -> std::sync::MutexGuard<'static, ()> {
     let guard = console::test_lock();
     ACTIVE_SESSION.store(0, Ordering::SeqCst);
-    for v in [&START, &CONTROL, &CLOSE, &STOPS, &CLOSES, &ENUMERATED] {
+    for v in [
+        &START,
+        &CONTROL,
+        &CLOSE,
+        &STOPS,
+        &CLOSES,
+        &ENUMERATED,
+        &REQUIRED,
+    ] {
         v.store(0, Ordering::SeqCst);
     }
     STOP_HANDLE.store(0, Ordering::SeqCst);
@@ -59,10 +68,14 @@ pub(super) unsafe fn close(_: PROCESSTRACE_HANDLE) -> u32 {
 
 pub(super) unsafe fn enumerate(
     ptrs: *mut *mut EVENT_TRACE_PROPERTIES,
-    _: u32,
+    capacity: u32,
     count: &mut u32,
 ) -> u32 {
     ENUMERATED.fetch_add(1, Ordering::SeqCst);
+    *count = REQUIRED.load(Ordering::SeqCst);
+    if capacity < *count {
+        return 234;
+    }
     // A name match with no application marker must never be stopped, even if
     // the encoded PID is gone. Only the second entry belongs to netattrib.
     *count = 2;
@@ -448,4 +461,47 @@ fn pr2a_stop_name_uses_provider_ansi_and_bounded_terminator() {
     );
     assert_eq!(decode_ansi(b"abc", 1252).as_deref(), Some("abc"));
     assert_eq!(decode_ansi(b"\xff", 65001), None);
+}
+
+#[test]
+fn pr2b_more_than_64_sessions() {
+    let _guard = setup();
+    let snap = [4, std::process::id()].map(|pid| crate::process::query::SnapEntry {
+        pid,
+        ppid: 0,
+        create_time: 1,
+        session_id: 0,
+        name: String::new(),
+    });
+    REQUIRED.store(65, Ordering::SeqCst);
+    let stopped = sweep(Ok(snap.to_vec()), |_| Err(ERROR_INVALID_PARAMETER));
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(STOPS.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn pr2b_logger_must_end_inside_declared_field() {
+    let mut p = Props::new();
+    p.logger[0] = 65;
+    p.header.LogFileNameOffset = p.header.LoggerNameOffset + 2;
+    assert_eq!(p.logger_name(), None);
+    p.header.LogFileNameOffset = 0;
+    p.header.Wnode.BufferSize = p.header.LoggerNameOffset + 2;
+    assert_eq!(p.logger_name(), None);
+    p.header.LoggerNameOffset += 1;
+    assert_eq!(p.logger_name(), None);
+}
+#[test]
+fn pr2b_exact_tdh_layouts() {
+    assert_eq!(decode_u32(&[0; 5]), None);
+    assert_eq!(decode_u64(&[0; 9]), None);
+    assert_eq!(decode_wstr(&[65, 0, 1]), None);
+    assert_eq!(decode_wstr(&[65, 0]).as_deref(), Some("A"));
+}
+
+#[test]
+fn pr2b_unreasonable_session_count_is_an_error() {
+    let _guard = setup();
+    REQUIRED.store(u32::MAX, Ordering::SeqCst);
+    assert!(matches!(enumerate_traces(), Err(ERROR_MORE_DATA)));
+    assert_eq!(STOPS.load(Ordering::SeqCst), 0);
 }

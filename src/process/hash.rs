@@ -11,11 +11,15 @@ use windows_sys::Win32::Security::Cryptography::{
 
 pub struct Sha256Provider(BCRYPT_ALG_HANDLE);
 
+fn opened<T>(st: i32, h: BCRYPT_ALG_HANDLE, own: impl FnOnce(BCRYPT_ALG_HANDLE) -> T) -> Option<T> {
+    (st >= 0).then(|| own(h))
+}
+
 impl Sha256Provider {
     pub fn open() -> Option<Self> {
         let mut h: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
         let st = unsafe { BCryptOpenAlgorithmProvider(&mut h, w!("SHA256"), std::ptr::null(), 0) };
-        (st >= 0).then_some(Sha256Provider(h))
+        opened(st, h, Sha256Provider)
     }
 
     pub fn hash_reader(&self, r: impl Read) -> std::io::Result<String> {
@@ -130,4 +134,17 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+}
+
+#[test]
+fn pr2b_failed_open_does_not_close() {
+    struct Fake<'a>(&'a std::cell::Cell<u32>);
+    impl Drop for Fake<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1)
+        }
+    }
+    let closes = std::cell::Cell::new(0);
+    drop(opened(-1, std::ptr::null_mut(), |_| Fake(&closes)));
+    assert_eq!(closes.get(), 0);
 }
