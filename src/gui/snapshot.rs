@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -48,15 +48,17 @@ pub const STATE_LOCAL_IN: &str = "LOCAL/IN";
 /// table reflects it at once.
 pub struct Control {
     keep_history: AtomicBool,
-    clear: AtomicBool,
+    sequence: Arc<AtomicU64>,
+    watermark: AtomicU64,
     wake: AtomicBool,
 }
 
 impl Control {
-    pub fn new(keep_history: bool) -> Self {
+    pub fn new(keep_history: bool, sequence: Arc<AtomicU64>) -> Self {
         Control {
             keep_history: AtomicBool::new(keep_history),
-            clear: AtomicBool::new(false),
+            sequence,
+            watermark: AtomicU64::new(0),
             wake: AtomicBool::new(false),
         }
     }
@@ -67,7 +69,8 @@ impl Control {
     }
 
     pub fn clear_history(&self) {
-        self.clear.store(true, Ordering::Relaxed);
+        self.watermark
+            .store(self.sequence.load(Ordering::SeqCst), Ordering::SeqCst);
         self.wake.store(true, Ordering::Relaxed);
     }
 }
@@ -92,8 +95,9 @@ pub struct Conn {
     pub state: &'static str,
     pub tcp_state: &'static str,
     pub dir: Direction,
-    pub tx: u64,
-    pub rx: u64,
+    pub coverage: crate::model::Coverage,
+    pub tx: Option<u64>,
+    pub rx: Option<u64>,
     pub last_activity: FileTime,
     pub first_seen: FileTime,
     /// `Some(t)`: closed, and the close was received at `t`.
@@ -144,6 +148,7 @@ pub enum Account {
     System,
     /// Another interactive user.
     Other,
+    Unknown,
 }
 
 impl Account {
@@ -153,12 +158,7 @@ impl Account {
             Some(Some(u)) if Some(u.sid.as_str()) == me => Account::User,
             Some(Some(u)) if is_system_sid(&u.sid) => Account::System,
             Some(Some(_)) => Account::Other,
-            // The token of a live process could not be read. Our own processes always can
-            // be, so this is a system or service process.
-            Some(None) if p.is_alive() => Account::System,
-            // Not looked up (yet), or exited first: services and the kernel run in session 0.
-            _ if p.session_id == 0 => Account::System,
-            _ => Account::User,
+            _ => Account::Unknown,
         }
     }
 
@@ -166,6 +166,7 @@ impl Account {
         match self {
             Account::User => lang.text("current user", "текущий пользователь"),
             Account::System => lang.text("system / service", "система / служба"),
+            Account::Unknown => lang.text("unknown account", "учётная запись неизвестна"),
             Account::Other => lang.text("other user", "другой пользователь"),
         }
     }
@@ -197,6 +198,7 @@ pub struct Stats {
     pub events_per_sec: u64,
     pub etw_lost: crate::Loss,
     pub dropped: u64,
+    pub log_dropped: u64,
     pub procs_alive: usize,
     pub uptime: u64,
 }
@@ -223,13 +225,16 @@ type ClosedQueue = Arc<Mutex<VecDeque<Record>>>;
 /// Consumer of the engine's record channel while the GUI owns the output.
 pub struct Feed {
     closed: ClosedQueue,
+    log_dropped: Arc<AtomicU64>,
     join: JoinHandle<()>,
 }
 
 impl Feed {
     /// The thread exits once the engine (the channel's sender) is dropped, after forwarding
     /// the final `shutdown` close records to `log`.
-    pub fn spawn(rx: Receiver<Record>, log: Option<SyncSender<Record>>) -> Feed {
+    pub fn spawn(rx: Receiver<Record>, log: Option<SyncSender<Record>>) -> Result<Feed, String> {
+        let log_dropped = Arc::new(AtomicU64::new(0));
+        let losses = log_dropped.clone();
         let closed = ClosedQueue::default();
         let queue = closed.clone();
         let join = std::thread::Builder::new()
@@ -245,20 +250,31 @@ impl Feed {
                         q.push_back(r.clone());
                     }
                     if let Some(tx) = &log {
-                        // Blocking is fine here: back-pressure lands on the engine's
-                        // `try_send`, which counts drops instead of stalling ETW.
-                        let _ = tx.send(r);
+                        if tx.try_send(r).is_err() {
+                            losses.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             })
-            .expect("spawn gui-feed thread");
-        Feed { closed, join }
+            .map_err(|e| format!("cannot start GUI feed: {e}"))?;
+        Ok(Feed {
+            closed,
+            join,
+            log_dropped,
+        })
     }
 
     pub fn join(self) -> Result<(), String> {
-        self.join
+        let result = self
+            .join
             .join()
-            .map_err(|_| "GUI output feed panicked".into())
+            .map_err(|_| "GUI output feed panicked".into());
+        let n = self.log_dropped.load(Ordering::Relaxed);
+        if n != 0 {
+            crate::combine(result, Err(format!("GUI log dropped {n} records")))
+        } else {
+            result
+        }
     }
 }
 
@@ -269,7 +285,8 @@ pub fn spawn_sampler(
     shared: Shared,
     control: Arc<Control>,
     repaint: Arc<OnceLock<egui::Context>>,
-) -> JoinHandle<()> {
+) -> Result<JoinHandle<()>, String> {
+    let losses = feed.log_dropped.clone();
     let queue = feed.closed.clone();
     std::thread::Builder::new()
         .name("gui-sampler".into())
@@ -300,7 +317,8 @@ pub fn spawn_sampler(
                 };
                 last = (events, Instant::now());
                 seq += 1;
-                let snap = build(&engine, &enr, me.as_deref(), &closed, now, seq, rate);
+                let mut snap = build(&engine, &enr, me.as_deref(), &closed, now, seq, rate);
+                snap.stats.log_dropped = losses.load(Ordering::Relaxed);
                 *shared.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
                 if let Some(ctx) = repaint.get() {
                     ctx.request_repaint();
@@ -318,7 +336,7 @@ pub fn spawn_sampler(
                 ctx.request_repaint();
             }
         })
-        .expect("spawn gui-sampler thread")
+        .map_err(|e| format!("cannot start GUI sampler: {e}"))
 }
 
 /// Moves newly closed connections from the feed's queue into `closed` (oldest first) and
@@ -329,10 +347,9 @@ fn retain_closed(
     control: &Control,
     now: FileTime,
 ) {
-    if control.clear.swap(false, Ordering::Relaxed) {
-        closed.clear();
-        queue.clear();
-    }
+    let watermark = control.watermark.load(Ordering::SeqCst);
+    closed.retain(|(_, r)| r.sequence > watermark);
+    queue.retain(|r| r.sequence > watermark);
     // Retention runs from arrival: a `gone`/`idle` close is stamped with the time the flow
     // went quiet, which can be long before it reaches us.
     closed.extend(queue.drain(..).map(|r| (now, r)));
@@ -378,6 +395,7 @@ fn build(
     let mut conns = Vec::with_capacity(live.live.len() + closed.len());
     for c in live.live {
         let mut row = tree.conn(enr, c.proc, c.key);
+        row.coverage = c.coverage;
         row.domain = enr.dns.domain(c.key.remote.ip(), &c.passive);
         row.tcp_state = c.state.label();
         row.dir = c.dir;
@@ -388,6 +406,7 @@ fn build(
     }
     for (t, r) in closed {
         let mut row = tree.conn(enr, r.proc.clone(), r.key);
+        row.coverage = r.coverage;
         row.domain = enr.dns.domain(r.key.remote.ip(), &r.passive);
         row.tcp_state = r.state.label();
         row.dir = r.direction;
@@ -413,6 +432,7 @@ fn build(
         stats: Stats {
             events_per_sec,
             etw_lost: *c.loss.lock().unwrap(),
+            log_dropped: 0,
             dropped: c.dropped.load(Ordering::Relaxed),
             procs_alive: live.procs_alive,
             uptime: now.saturating_sub(engine.started),
@@ -421,24 +441,44 @@ fn build(
 }
 
 /// Pairs the two ends of each loopback connection (the client's `local -> remote` is the
-/// server's `remote -> local`; live rows win over closed history for the same tuple), then
-/// sets every row's display state.
+/// server's `remote -> local`). Only unique reciprocal lifetimes are evidence.
 pub(super) fn finish_rows(conns: &mut [Conn]) {
-    let mut ends: HashMap<(Proto, SocketAddr, SocketAddr), usize> = HashMap::new();
-    for (i, c) in conns.iter().enumerate().rev() {
+    let mut ends: HashMap<(Proto, SocketAddr, SocketAddr), Vec<usize>> = HashMap::new();
+    for (i, c) in conns.iter().enumerate() {
         if c.key.remote.ip().is_loopback() {
-            ends.insert((c.key.proto, c.key.local, c.key.remote), i);
+            ends.entry((c.key.proto, c.key.local, c.key.remote))
+                .or_default()
+                .push(i);
         }
     }
+    let end = |c: &Conn| {
+        if c.closed.is_some() {
+            c.last_activity
+        } else {
+            FileTime::MAX
+        }
+    };
+    let candidates: Vec<_> = conns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut peers = ends
+                .get(&(c.key.proto, c.key.remote, c.key.local))?
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    j != i && c.first_seen <= end(&conns[j]) && conns[j].first_seen <= end(c)
+                });
+            let only = peers.next()?;
+            peers.next().is_none().then_some(only)
+        })
+        .collect();
     let links: Vec<(usize, LocalLink)> = conns
         .iter()
         .enumerate()
         .filter(|(_, c)| c.key.remote.ip().is_loopback())
         .map(|(i, c)| {
-            let peer = ends
-                .get(&(c.key.proto, c.key.remote, c.key.local))
-                .copied()
-                .filter(|&j| j != i);
+            let peer = candidates[i].filter(|&j| candidates[j] == Some(i));
             let inbound = match (c.dir, peer.map(|j| conns[j].dir)) {
                 (Direction::Inbound, _) | (Direction::Unknown, Some(Direction::Outbound)) => true,
                 (Direction::Outbound, _) | (Direction::Unknown, Some(Direction::Inbound)) => false,
@@ -514,8 +554,9 @@ impl TreeBuilder {
             state: "",
             tcp_state: "",
             dir: Direction::Unknown,
-            tx: 0,
-            rx: 0,
+            coverage: Default::default(),
+            tx: None,
+            rx: None,
             last_activity: 0,
             first_seen: 0,
             closed: None,
@@ -703,6 +744,7 @@ mod tests {
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let p = proc(&mut t, 7, 1, 1, "curl.exe");
+        let sequence = Arc::new(AtomicU64::new(0));
         let close = |port: u16| Record {
             enqueued: std::time::Instant::now(),
             passive: None,
@@ -716,8 +758,10 @@ mod tests {
             },
             state: ConnState::Closed,
             direction: Direction::Outbound,
-            bytes_sent: 0,
-            bytes_recv: 0,
+            sequence: sequence.fetch_add(1, Ordering::SeqCst) + 1,
+            coverage: Default::default(),
+            bytes_sent: None,
+            bytes_recv: None,
             retransmits: 0,
             duration: 0,
             source: Source::Etw,
@@ -725,12 +769,21 @@ mod tests {
             reason: None,
             dns: None,
         };
+        let (input, rx) = std::sync::mpsc::sync_channel(2);
+        let (log, _blocked) = std::sync::mpsc::sync_channel(1);
+        input.send(close(1)).unwrap();
+        input.send(close(2)).unwrap();
+        drop(input);
+        let feed = Feed::spawn(rx, Some(log)).unwrap();
+        let history = feed.closed.clone();
+        assert!(feed.join().unwrap_err().contains("dropped 1"));
+        assert_eq!(history.lock().unwrap().len(), 2);
         let s = TICKS_PER_SEC;
         let mut closed = VecDeque::new();
         let mut queue: VecDeque<Record> = (1..=3).map(close).collect();
 
         // History off: rows expire 10 s after they arrived, however old their timestamps.
-        let control = Control::new(false);
+        let control = Control::new(false, sequence.clone());
         retain_closed(&mut closed, &mut queue, &control, 100 * s);
         assert_eq!((closed.len(), queue.len()), (3, 0));
         retain_closed(&mut closed, &mut queue, &control, 109 * s);
@@ -747,10 +800,12 @@ mod tests {
         assert_eq!(closed.front().unwrap().1.key.local.port(), 1005);
 
         // Clear drops the history and anything still queued.
+        let backlog = close(11);
         queue.push_back(close(9));
         control.clear_history();
         retain_closed(&mut closed, &mut queue, &control, 10_001 * s);
         assert!(closed.is_empty() && queue.is_empty());
+        queue.push_back(backlog);
         queue.push_back(close(10));
         retain_closed(&mut closed, &mut queue, &control, 10_002 * s);
         assert_eq!(closed.len(), 1, "clearing is one-shot");
@@ -812,5 +867,10 @@ mod tests {
         let lone = conns[2].link.as_ref().unwrap();
         assert!(!lone.inbound && lone.peer.is_none());
         assert!(conns[3].link.is_none());
+        conns[0].closed = Some(500);
+        conns[0].last_activity = 5;
+        conns[1].first_seen = 505;
+        finish_rows(&mut conns);
+        assert!(conns[0].link.as_ref().unwrap().peer.is_none());
     }
 }

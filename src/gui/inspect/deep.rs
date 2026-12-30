@@ -84,7 +84,11 @@ impl Inspector {
             ui.selectable_value(&mut self.tab, Tab::Resources, t("Resources", "Ресурсы"));
             ui.selectable_value(&mut self.tab, Tab::Environment, t("Environment", "Среда"));
         });
+        self.changed_tab(previous);
+    }
+    fn changed_tab(&mut self, previous: Tab) {
         if previous != self.tab {
+            self.selection = self.selection.wrapping_add(1);
             self.cpu_baseline = None;
             self.cpu_percent = None;
             self.next_sample = None;
@@ -284,7 +288,9 @@ impl Inspector {
             status_row(
                 ui,
                 user,
-                if live && p.user.get().is_none() {
+                if !p.included() {
+                    t("Not collected", "Не собирались")
+                } else if live && p.user.get().is_none() {
                     lang.detail_loading()
                 } else {
                     lang.detail_failure(Failure::Unavailable)
@@ -310,6 +316,7 @@ impl Inspector {
                 Some(Verification(Ok(Signature::Unavailable))) => {
                     ui.weak(lang.detail_failure(Failure::Unavailable))
                 }
+                None if !p.included() => ui.weak(t("Not collected", "Не собирались")),
                 None if p.signature.get().is_none() && live => ui.weak(lang.detail_loading()),
                 None => ui.weak(lang.detail_failure(Failure::Unavailable)),
             },
@@ -790,4 +797,12 @@ mod tests {
         assert_eq!(cpu_usage(previous, previous), None);
         assert_eq!(cpu_usage(next, previous), None);
     }
+}
+
+#[test]
+fn pr4_environment_visit() {
+    let mut i = Inspector::default();
+    let previous = i.selection;
+    i.changed_tab(Tab::Environment);
+    assert_ne!(previous, i.selection);
 }

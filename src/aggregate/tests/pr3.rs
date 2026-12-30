@@ -27,7 +27,7 @@ fn retained_boundary() {
         assert!(drain(&rx).is_empty());
         e.on_net(ev(100, NetOp::Connect, k(), 0, 8 * S));
         e.on_net(ev(100, NetOp::Send, k(), 41, 6 * S - 1));
-        assert_eq!(e.snapshot(&opts()).rows[0].tx, 0);
+        assert_eq!(e.snapshot(&opts()).rows[0].tx.unwrap(), 0);
     }
 }
 #[test]
@@ -59,7 +59,7 @@ fn final_replay_before_snapshot() {
     e.on_process_stop(301, S, 4 * S, "early.exe");
     let snap = e.final_snapshot(&opts());
     assert_eq!(snap.rows.len(), 1);
-    assert_eq!((snap.rows[0].tx, snap.rows[0].active), (23, 1));
+    assert_eq!((snap.rows[0].tx.unwrap(), snap.rows[0].active), (23, 1));
 }
 #[test]
 fn mutation_cursor_records_idle_close() {
@@ -125,6 +125,6 @@ fn scope_ambiguity_is_not_a_third_flow() {
     e.on_net(ev(100, NetOp::Send, scoped(0), 11, 4 * S));
     let s = e.snapshot(&opts());
     assert_eq!(s.live_total, 2);
-    assert_eq!(s.rows[0].tx, 0);
+    assert_eq!(s.rows[0].tx.unwrap(), 0);
     assert_eq!(canonical(scoped(3).local), scoped(3).local);
 }

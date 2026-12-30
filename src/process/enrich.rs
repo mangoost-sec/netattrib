@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Weak};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::hash::Sha256Provider;
@@ -35,19 +34,23 @@ pub(super) fn submit(tx: &SyncSender<Weak<Process>>, p: &Arc<Process>) {
 }
 
 /// `hash`: SHA-256 of every image (`--hash`). `verify`: Authenticode status (the GUI).
-pub fn spawn(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) -> JoinHandle<()> {
+pub fn spawn(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
     let files = (hash || verify).then(|| {
         let (tx, files_rx) = sync_channel(1024);
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("enrich-files".into())
             .spawn(move || run_files(files_rx, hash, verify))
-            .expect("spawn enrich-files thread");
+        {
+            crate::note(format!("warning: file enrichment disabled: {e}"));
+        }
         tx
     });
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("enrich".into())
         .spawn(move || run(rx, files))
-        .expect("spawn enrich thread")
+    {
+        crate::note(format!("warning: enrichment disabled: {e}"));
+    }
 }
 
 fn run(rx: Receiver<Weak<Process>>, files: Option<SyncSender<Weak<Process>>>) {
@@ -87,7 +90,11 @@ fn run_files(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
                 continue;
             };
             if verify {
-                let sig = cached(&p, &mut signatures, |path| Some(signature::verify(path)));
+                let sig = cached(&p, &mut signatures, |path| {
+                    let v = signature::verify(path);
+                    (v.status() != "unavailable").then_some(v)
+                });
+                let sig = Some(sig.unwrap_or(Verification(Ok(signature::Signature::Unavailable))));
                 for target in jobs.iter().filter_map(Weak::upgrade) {
                     let _ = target.signature.set(sig.clone());
                 }
@@ -138,7 +145,7 @@ fn cached<T: Clone>(
             return v.clone();
         }
     }
-    let v = compute(&p.path);
+    let v = Some(compute(&p.path)?);
     trim_cache(cache, |v| v.2);
     cache.insert(
         p.key.clone(),
@@ -185,6 +192,28 @@ fn pr2b_no_cwd_image_enrichment() {
         exit_time: None,
     });
     assert_eq!(cached(&p, &mut HashMap::new(), |_| Some(1)), None);
+}
+#[test]
+fn pr4_transient_file_not_permanent() {
+    use super::{ProcessTable, Seed};
+    let mut t = ProcessTable::new(Default::default(), sync_channel(1).0);
+    let p = t.insert(Seed {
+        pid: 42,
+        ppid: 0,
+        create_time: 1,
+        session_id: 0,
+        name: "app.exe".into(),
+        path: std::env::current_exe()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap(),
+        attribution: crate::model::Attribution::Exact,
+        exit_time: None,
+    });
+    let mut cache = HashMap::new();
+    assert_eq!(cached(&p, &mut cache, |_| None), None);
+    assert_eq!(cached(&p, &mut cache, |_| Some(42)), Some(42));
 }
 
 #[test]

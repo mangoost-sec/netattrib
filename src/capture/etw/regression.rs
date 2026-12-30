@@ -99,6 +99,7 @@ pub(super) unsafe fn enumerate(
 fn ctx() -> Arc<Consumer> {
     let dns = Dns::new(false, 0);
     let cfg = crate::EngineConfig {
+        coverage: crate::model::Coverage::Full,
         include_loopback: false,
         listening: false,
         inspect_binds: false,
@@ -229,7 +230,8 @@ fn guard_cleans_up_on_group_open_and_poller_spawn_errors() {
                 return Err("poller spawn".into());
             }
             capture.poller = Some(std::thread::spawn(|| Ok(())));
-            crate::open_append(&std::path::PathBuf::new()).map_err(|e| e.to_string())?;
+            crate::open_append(&std::path::PathBuf::new(), crate::output::Format::Table, "")
+                .map_err(|e| e.to_string())?;
             Ok(())
         })();
         let stopped = console::stop_requested();

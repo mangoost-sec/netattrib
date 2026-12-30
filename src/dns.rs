@@ -114,10 +114,13 @@ impl Dns {
             for i in 0..workers.max(1) {
                 let guard = winsock.clone();
                 let (dns, rx) = (Arc::downgrade(&dns), rx.clone());
-                std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name(format!("rdns-{}", i))
                     .spawn(move || ptr_worker(dns, rx, guard))
-                    .expect("spawn rdns worker");
+                {
+                    crate::note(format!("warning: PTR worker unavailable: {e}"));
+                    break;
+                }
             }
         }
         dns

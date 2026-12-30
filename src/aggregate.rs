@@ -39,6 +39,7 @@ const MAX_DNS_NAMES_PER_EXE: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct EngineConfig {
+    pub coverage: crate::model::Coverage,
     pub include_loopback: bool,
     pub listening: bool,
     pub inspect_binds: bool,
@@ -52,6 +53,7 @@ pub struct EngineConfig {
 
 #[derive(Default)]
 pub struct Counters {
+    pub sequence: Arc<AtomicU64>,
     pub etw_events: AtomicU64,
     pub net_events: AtomicU64,
     /// Accepted by the shared output queue, not yet flushed by any sink.
@@ -71,6 +73,7 @@ pub struct Counters {
 }
 
 struct Flow {
+    coverage: crate::model::Coverage,
     passive: Option<Evidence>,
     state_at: FileTime,
     proc: Arc<Process>,
@@ -201,6 +204,7 @@ struct EarlyDns {
 }
 
 pub struct State {
+    coverage: crate::model::Coverage,
     early_dns: VecDeque<EarlyDns>,
     mutation: u64,
     pub procs: ProcessTable,
@@ -251,6 +255,7 @@ impl Engine {
             #[cfg(test)]
             published_locked: Default::default(),
             state: Mutex::new(State {
+                coverage: cfg.coverage,
                 early_dns: VecDeque::new(),
                 mutation: 0,
                 procs,
@@ -282,6 +287,7 @@ impl Engine {
             .store(self.state.try_lock().is_err(), Ordering::Relaxed);
         let Some(tx) = &self.out else { return };
         for mut r in outbox {
+            r.sequence = self.counters.sequence.fetch_add(1, Ordering::SeqCst) + 1;
             r.enqueued = std::time::Instant::now();
             match tx.try_send(r) {
                 Ok(()) => self.counters.accepted.fetch_add(1, Ordering::Relaxed),
@@ -597,8 +603,10 @@ impl State {
                 },
                 state: ConnState::Unknown,
                 direction: Direction::Outbound,
-                bytes_sent: 0,
-                bytes_recv: 0,
+                sequence: 0,
+                coverage: Default::default(),
+                bytes_sent: None,
+                bytes_recv: None,
                 retransmits: 0,
                 duration: 0,
                 source: Source::Etw,
@@ -897,6 +905,7 @@ impl State {
             dns.prefetch(ip);
         }
         let flow = Flow {
+            coverage: self.coverage.for_proto(key.proto),
             state_at: ts,
             passive,
             proc,
@@ -1348,8 +1357,10 @@ fn record(
         key,
         state,
         direction: dir,
-        bytes_sent: f.tx,
-        bytes_recv: f.rx,
+        sequence: 0,
+        coverage: f.coverage,
+        bytes_sent: f.coverage.measured(f.tx),
+        bytes_recv: f.coverage.measured(f.rx),
         retransmits: f.retrans,
         duration: ts.saturating_sub(f.first_seen),
         source: f.source,
@@ -1386,8 +1397,10 @@ fn listener_record(
             ConnState::Bound
         },
         direction: Direction::Inbound,
-        bytes_sent: 0,
-        bytes_recv: 0,
+        sequence: 0,
+        coverage: Default::default(),
+        bytes_sent: None,
+        bytes_recv: None,
         retransmits: 0,
         duration: 0,
         source: Source::Poll,
@@ -1436,8 +1449,9 @@ pub struct TopRow {
     pub total: u64,
     pub tcp: u64,
     pub udp: u64,
-    pub tx: u64,
-    pub rx: u64,
+    pub coverage: crate::model::Coverage,
+    pub tx: Option<u64>,
+    pub rx: Option<u64>,
     pub unique_remotes: usize,
     pub remotes_overflow: u64,
     pub top_remotes: Vec<RemoteRow>,
@@ -1459,8 +1473,9 @@ pub struct LiveConn {
     pub key: FlowKey,
     pub state: ConnState,
     pub dir: Direction,
-    pub tx: u64,
-    pub rx: u64,
+    pub coverage: crate::model::Coverage,
+    pub tx: Option<u64>,
+    pub rx: Option<u64>,
     pub first_seen: FileTime,
     pub last_activity: FileTime,
     pub source: Source,
@@ -1534,8 +1549,9 @@ impl State {
                     total: e.total,
                     tcp: e.tcp,
                     udp: e.udp,
-                    tx: e.tx,
-                    rx: e.rx,
+                    coverage: self.coverage,
+                    tx: self.coverage.measured(e.tx),
+                    rx: self.coverage.measured(e.rx),
                     unique_remotes: e.remotes.len(),
                     remotes_overflow: e.remotes_overflow,
                     top_remotes: remotes,
@@ -1555,8 +1571,9 @@ impl State {
                 key: *k,
                 state: f.state,
                 dir: f.dir,
-                tx: f.tx,
-                rx: f.rx,
+                coverage: f.coverage,
+                tx: f.coverage.measured(f.tx),
+                rx: f.coverage.measured(f.rx),
                 first_seen: f.first_seen,
                 last_activity: f.last_activity,
                 source: f.source,
@@ -1617,6 +1634,7 @@ mod tests {
         }
         let (tx, rx) = sync_channel(1024);
         let cfg = EngineConfig {
+            coverage: crate::model::Coverage::Full,
             include_loopback: false,
             listening: false,
             inspect_binds: false,
@@ -1759,7 +1777,7 @@ mod tests {
         let records = drain(&rx);
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].reason, Some(CloseReason::Disconnect));
-        assert_eq!(records[1].bytes_sent, 37);
+        assert_eq!(records[1].bytes_sent.unwrap(), 37);
         assert_eq!(e.state.lock().unwrap().pending_events, 1);
     }
 
@@ -1822,7 +1840,10 @@ mod tests {
         assert_eq!(recs[0].kind, EventKind::Open);
         assert_eq!(recs[0].direction, Direction::Outbound);
         assert_eq!(recs[1].kind, EventKind::Close);
-        assert_eq!((recs[1].bytes_sent, recs[1].bytes_recv), (1000, 5000));
+        assert_eq!(
+            (recs[1].bytes_sent.unwrap(), recs[1].bytes_recv.unwrap()),
+            (1000, 5000)
+        );
         assert_eq!(recs[1].reason, Some(CloseReason::Disconnect));
         // Late data after close is suppressed by the tombstone.
         e.on_net(ev(100, NetOp::Recv, k, 10, 3 * S + 5));
@@ -1859,7 +1880,7 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].proc.name, "late.exe");
         let snap = e.snapshot(&opts());
-        assert_eq!(snap.rows[0].tx, 700);
+        assert_eq!(snap.rows[0].tx.unwrap(), 700);
     }
 
     #[test]
@@ -1883,7 +1904,11 @@ mod tests {
         assert_eq!(close.ts, 5 * S + 3);
         assert_eq!(close.duration, 3);
         assert_eq!(
-            (close.bytes_sent, close.bytes_recv, close.retransmits),
+            (
+                close.bytes_sent.unwrap(),
+                close.bytes_recv.unwrap(),
+                close.retransmits
+            ),
             (7, 11, 1)
         );
     }
@@ -1917,7 +1942,7 @@ mod tests {
                 (successor, 5 * S)
             );
             assert_eq!(new[1].reason, Some(CloseReason::Disconnect));
-            assert_eq!((new[1].ts, new[1].bytes_sent), (6 * S + 3, 13));
+            assert_eq!((new[1].ts, new[1].bytes_sent.unwrap()), (6 * S + 3, 13));
             e.shutdown(9 * S);
             assert!(drain(&rx).is_empty());
         }
@@ -1943,7 +1968,7 @@ mod tests {
         assert_eq!(close.len(), 1);
         assert!(Arc::ptr_eq(&open[0].proc, &close[0].proc));
         assert_eq!(close[0].reason, Some(CloseReason::Disconnect));
-        assert_eq!((close[0].ts, close[0].bytes_sent), (6 * S + 1, 17));
+        assert_eq!((close[0].ts, close[0].bytes_sent.unwrap()), (6 * S + 1, 17));
 
         e.on_net(ev(pid, NetOp::Connect, k, 0, 7 * S));
         let new = drain(&rx);
@@ -1965,14 +1990,14 @@ mod tests {
         assert_eq!(old.len(), 2);
         assert_eq!(old[0].proc.create_time, 3 * S);
         assert_eq!(old[1].reason, Some(CloseReason::Gone));
-        assert_eq!((old[1].ts, old[1].bytes_sent), (6 * S, 0));
+        assert_eq!((old[1].ts, old[1].bytes_sent.unwrap()), (6 * S, 0));
 
         start(&e, 300, 5 * S + 1);
         let new = drain(&rx);
         assert_eq!(new.len(), 2);
         assert_eq!((new[0].ts, new[0].proc.create_time), (6 * S, 5 * S + 1));
         assert_eq!(new[1].reason, Some(CloseReason::Disconnect));
-        assert_eq!((new[1].ts, new[1].bytes_sent), (6 * S + 1, 23));
+        assert_eq!((new[1].ts, new[1].bytes_sent.unwrap()), (6 * S + 1, 23));
     }
 
     #[test]
@@ -2077,7 +2102,10 @@ mod tests {
         assert_eq!(records.len(), 4);
         let old_close = &records[1];
         assert_eq!(old_close.reason, Some(CloseReason::Gone));
-        assert_eq!((old_close.proc.pid, old_close.bytes_sent), (100, 31));
+        assert_eq!(
+            (old_close.proc.pid, old_close.bytes_sent.unwrap()),
+            (100, 31)
+        );
         assert_eq!(records[2].kind, EventKind::Open);
         assert_eq!(records[2].proc.pid, 200);
         let new_close = &records[3];
@@ -2085,8 +2113,8 @@ mod tests {
         assert_eq!(
             (
                 new_close.proc.pid,
-                new_close.bytes_sent,
-                new_close.bytes_recv,
+                new_close.bytes_sent.unwrap(),
+                new_close.bytes_recv.unwrap(),
                 new_close.ts
             ),
             (200, 17, 0, 7 * S)
@@ -2119,7 +2147,7 @@ mod tests {
                 assert_eq!(records.len(), 2, "only the old owner's open and close");
                 assert_eq!(records[1].reason, Some(CloseReason::Gone));
                 assert_eq!(
-                    (records[1].proc.create_time, records[1].bytes_sent),
+                    (records[1].proc.create_time, records[1].bytes_sent.unwrap()),
                     (S, 31)
                 );
             }
@@ -2134,7 +2162,7 @@ mod tests {
             if !polled {
                 assert_eq!(records[1].reason, Some(CloseReason::Gone));
                 assert_eq!(
-                    (records[1].proc.create_time, records[1].bytes_sent),
+                    (records[1].proc.create_time, records[1].bytes_sent.unwrap()),
                     (S, 31)
                 );
             }
@@ -2144,7 +2172,10 @@ mod tests {
             assert_eq!(new_records[0].ts, connect.ts);
             assert_eq!(new_records[1].reason, Some(CloseReason::Disconnect));
             assert_eq!(
-                (new_records[1].proc.create_time, new_records[1].bytes_sent),
+                (
+                    new_records[1].proc.create_time,
+                    new_records[1].bytes_sent.unwrap()
+                ),
                 (5 * S, 0)
             );
             assert_eq!(new_records[1].ts, 8 * S);
@@ -2203,7 +2234,10 @@ mod tests {
         assert_eq!(recs[0].direction, Direction::Outbound);
         assert_eq!(recs[1].kind, EventKind::Close);
         assert_eq!(recs[1].source, Source::Etw);
-        assert_eq!((recs[1].bytes_sent, recs[1].bytes_recv), (56, 928));
+        assert_eq!(
+            (recs[1].bytes_sent.unwrap(), recs[1].bytes_recv.unwrap()),
+            (56, 928)
+        );
         assert_eq!(recs[1].reason, Some(CloseReason::Disconnect));
     }
 
@@ -2224,7 +2258,7 @@ mod tests {
             .find(|r| r.kind == EventKind::Close)
             .expect("closed");
         assert_eq!(close.reason, Some(CloseReason::Disconnect));
-        assert_eq!(close.bytes_recv, 928);
+        assert_eq!(close.bytes_recv.unwrap(), 928);
         assert_eq!(
             recs.iter().filter(|r| r.kind == EventKind::Close).count(),
             1
@@ -2330,7 +2364,7 @@ mod tests {
         e.tick(70 * S);
         let recs = drain(&rx);
         assert_eq!(recs[0].reason, Some(CloseReason::Idle));
-        assert_eq!(recs[0].bytes_sent, 1200);
+        assert_eq!(recs[0].bytes_sent.unwrap(), 1200);
     }
 
     #[test]
@@ -2347,7 +2381,10 @@ mod tests {
         let s = e.snapshot(&opts());
         assert_eq!(s.rows.len(), 1);
         let r = &s.rows[0];
-        assert_eq!((r.total, r.active, r.unique_remotes, r.rx), (3, 3, 2, 300));
+        assert_eq!(
+            (r.total, r.active, r.unique_remotes, r.rx.unwrap()),
+            (3, 3, 2, 300)
+        );
         assert_eq!(r.top_remotes[0].ip, "1.1.1.1".parse::<IpAddr>().unwrap());
         assert_eq!(r.top_remotes[0].stat.conns, 2);
     }

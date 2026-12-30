@@ -115,6 +115,9 @@ struct Cli {
     /// Emit CSV with a header row.
     #[arg(long)]
     csv: bool,
+    /// Allow raw text cells for machine readers. Prefer --json-lines for lossless data.
+    #[arg(long, requires = "csv")]
+    raw_csv: bool,
 
     /// Write the primary output to FILE (appends) instead of stdout.
     #[arg(short = 'o', long, value_name = "FILE")]
@@ -203,13 +206,93 @@ Examples (elevated prompt recommended):
   netattrib --group --json-lines --interval 10000    aggregate records every 10 s (SIEM)
   netattrib --csv --duration 60 > conns.csv          one-minute capture of everything";
 
-fn open_append(p: &PathBuf) -> std::io::Result<Box<dyn Write + Send>> {
-    let f = OpenOptions::new().create(true).append(true).open(p)?;
-    Ok(Box::new(BufWriter::with_capacity(64 * 1024, f)))
+type WriterBox = Box<dyn Write + Send>;
+fn open_append(
+    p: &std::path::Path,
+    format: Format,
+    schema: &str,
+) -> std::io::Result<(WriterBox, bool)> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(p)?;
+    let len = f.metadata()?.len();
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incompatible schema or incomplete append record",
+        )
+    };
+    if len != 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut byte = [0];
+        f.read_exact(&mut byte)?;
+        if byte[0] != b'\n' {
+            return Err(invalid());
+        }
+        match format {
+            Format::Csv | Format::RawCsv => {
+                f.rewind()?;
+                let mut reader = BufReader::new(&mut f);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if line.trim_end_matches(['\r', '\n']) != schema {
+                    return Err(invalid());
+                }
+                // Quoted fields can contain line breaks. Validate logical row boundaries,
+                // not just the final byte, before allowing any append.
+                let columns = schema.split(',').count();
+                let mut quoted = false;
+                let mut count = 1;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    for c in line.bytes() {
+                        match c {
+                            b'"' => quoted = !quoted,
+                            b',' if !quoted => count += 1,
+                            _ => (),
+                        }
+                    }
+                    if !quoted {
+                        if count != columns {
+                            return Err(invalid());
+                        }
+                        count = 1;
+                    }
+                }
+                if quoted {
+                    return Err(invalid());
+                }
+            }
+            Format::JsonLines => {
+                // Our JSONL writer emits compact objects, terminated by LF or CRLF.
+                let mut tail = [0; 3];
+                if len < 3 {
+                    return Err(invalid());
+                }
+                f.seek(SeekFrom::End(-3))?;
+                f.read_exact(&mut tail)?;
+                if !tail.ends_with(b"}\n") && !tail.ends_with(b"}\r\n") {
+                    return Err(invalid());
+                }
+            }
+            Format::Table => {}
+        }
+    }
+    Ok((Box::new(BufWriter::with_capacity(64 * 1024, f)), len != 0))
 }
 
 fn note(msg: impl AsRef<str>) {
-    let _ = writeln!(std::io::stderr(), "netattrib: {}", msg.as_ref());
+    let _ = writeln!(
+        std::io::stderr(),
+        "netattrib: {}",
+        output::plain(msg.as_ref())
+    );
 }
 
 fn main() -> ExitCode {
@@ -350,6 +433,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut reserved = reserve_outputs(&cli)?;
     let format = if cli.json_lines {
         Format::JsonLines
+    } else if cli.raw_csv {
+        Format::RawCsv
     } else if cli.csv {
         Format::Csv
     } else {
@@ -485,37 +570,40 @@ fn run(cli: Cli) -> Result<(), String> {
     let (enrich_tx, enrich_rx) = sync_channel(4096);
     // The GUI flags unsigned processes, so it verifies every image's signature.
     // The enrichment worker exits with the engine sender; never wait for a long hash.
-    let _enrich_join = process::enrich::spawn(enrich_rx, cli.hash, gui);
+    process::enrich::spawn(enrich_rx, cli.hash, gui);
     let mut table = ProcessTable::new(filter, enrich_tx);
     table.load_snapshot(snap);
 
     // Sinks: the primary stream (unless the TUI or GUI owns the output) plus an optional
     // JSONL log.
-    let group = cli.group.then(|| {
-        // The text group view uses stdout, not the structured export path.
-        let path = if format == Format::Table {
-            None
-        } else {
-            cli.output.as_deref()
-        };
-        Destination::new("--group", path)
-    });
+    let group = cli
+        .group
+        .then(|| Destination::new("--group", cli.output.as_deref()));
     let mut sinks = Vec::new();
     if !cli.group && !gui {
-        let w: Box<dyn Write + Send> = match &cli.output {
-            Some(p) => open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?,
-            None => Box::new(BufWriter::with_capacity(64 * 1024, std::io::stdout())),
+        let (w, header): (WriterBox, bool) = match &cli.output {
+            Some(p) => open_append(p, format, output::CSV_HEADER)
+                .map_err(|e| format!("{}: {}", p.display(), e))?,
+            None => (
+                Box::new(BufWriter::with_capacity(64 * 1024, std::io::stdout())),
+                false,
+            ),
         };
         let sink = match format {
             Format::Table => Sink::Table(output::table::StreamTable::new(stdout_console, color), w),
             Format::JsonLines => Sink::JsonLines(w),
-            Format::Csv => Sink::Csv { w, header: false },
+            Format::Csv | Format::RawCsv => Sink::Csv {
+                w,
+                header,
+                raw: cli.raw_csv,
+            },
         };
         let label = if cli.output.is_some() { "-o" } else { "stdout" };
         sinks.push((Destination::new(label, cli.output.as_deref()), sink));
     }
     if let Some(p) = &cli.log {
-        let log = open_append(p).map_err(|e| format!("--log {}: {e}", p.display()))?;
+        let (log, _) = open_append(p, Format::JsonLines, "")
+            .map_err(|e| format!("--log {}: {e}", p.display()))?;
         sinks.push((Destination::new("--log", Some(p)), Sink::JsonLines(log)));
         if gui {
             // A new log now has an identity too; keep it even if later renamed.
@@ -532,17 +620,26 @@ fn run(cli: Cli) -> Result<(), String> {
     // forwards them to the `--log` writer.
     let (out_tx, writer, gui_feed) = if gui {
         let (log_tx, log_rx) = sync_channel(65_536);
-        let writer =
-            has_sinks.then(|| output::spawn_writer(log_rx, sinks, enricher.clone(), writer_opts));
-        let feed = gui::Feed::spawn(out_rx, has_sinks.then_some(log_tx));
+        let writer = has_sinks
+            .then(|| output::spawn_writer(log_rx, sinks, enricher.clone(), writer_opts))
+            .transpose()?;
+        let feed = gui::Feed::spawn(out_rx, has_sinks.then_some(log_tx))?;
         (Some(out_tx), writer, Some(feed))
     } else {
-        let writer =
-            has_sinks.then(|| output::spawn_writer(out_rx, sinks, enricher.clone(), writer_opts));
+        let writer = has_sinks
+            .then(|| output::spawn_writer(out_rx, sinks, enricher.clone(), writer_opts))
+            .transpose()?;
         (has_sinks.then_some(out_tx), writer, None)
     };
 
     let cfg = EngineConfig {
+        coverage: if !etw_on {
+            model::Coverage::Unavailable
+        } else if cli.no_bytes {
+            model::Coverage::UdpOnly
+        } else {
+            model::Coverage::Full
+        },
         include_loopback,
         listening: cli.listening,
         inspect_binds: gui,
@@ -681,23 +778,15 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     if let Some(dest) = group {
         if !dest.closed() {
-            let final_group = match format {
-                Format::Table => {
-                    let width = console::size().map(|(w, _)| w).unwrap_or(160);
-                    let text = output::top::render_summary(&final_snap, &enricher, width);
-                    write_stdout(&dest, text.as_bytes(), final_snap.rows.len() as u64);
-                    dest.result()
-                }
-                _ => emit_aggregates(
-                    &final_snap,
-                    "summary",
-                    now,
-                    format,
-                    &dest,
-                    &enricher,
-                    &mut csv_header,
-                ),
-            };
+            let final_group = emit_aggregates(
+                &final_snap,
+                "summary",
+                now,
+                format,
+                &dest,
+                &enricher,
+                &mut csv_header,
+            );
             result = combine(result, final_group);
         }
         dest.report(0);
@@ -733,11 +822,12 @@ fn finish_output(
         }
     }
     drop(engine);
+    let gui = gui_feed.is_some();
     if let Some(feed) = gui_feed {
         result = combine(result, feed.join());
     }
     if let Some(writer) = writer {
-        result = combine(result, writer.join(accepted.saturating_add(dropped)));
+        result = combine(result, writer.finish(accepted.saturating_add(dropped), gui));
     }
     for (label, counter) in [
         ("PTR wait high-water releases", &dns.stats.forced),
@@ -955,17 +1045,32 @@ fn emit_aggregates(
     enricher: &Enricher,
     csv_header: &mut bool,
 ) -> Result<(), String> {
-    let mut w: Box<dyn Write> = match &dest.path {
-        Some(p) => match open_append(p) {
-            Ok(w) => w,
-            Err(e) => {
-                dest.open_failed(e, snap.rows.len());
-                return dest.result();
-            }
-        },
-        None => Box::new(std::io::stdout().lock()),
-    };
-    write_aggregates(snap, kind, ts, format, dest, &mut w, enricher, csv_header)
+    let mut slot = dest.direct.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(match &dest.path {
+            Some(p) => match open_append(p, format, output::CSV_AGG_HEADER) {
+                Ok((w, nonempty)) => {
+                    *csv_header = !nonempty;
+                    w
+                }
+                Err(e) => {
+                    dest.open_failed(e, snap.rows.len());
+                    return dest.result();
+                }
+            },
+            None => Box::new(std::io::stdout()),
+        });
+    }
+    write_aggregates(
+        snap,
+        kind,
+        ts,
+        format,
+        dest,
+        slot.as_deref_mut().unwrap(),
+        enricher,
+        csv_header,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -979,17 +1084,28 @@ fn write_aggregates(
     enricher: &Enricher,
     csv_header: &mut bool,
 ) -> Result<(), String> {
+    if format == Format::Table {
+        let width = if dest.path.is_some() {
+            160
+        } else {
+            console::size().map(|(w, _)| w).unwrap_or(160)
+        };
+        let text = output::top::render_summary(snap, enricher, width);
+        dest.write(snap.rows.len() as u64, || w.write_all(text.as_bytes()));
+        dest.flush(|| w.flush());
+        return dest.result();
+    }
     let mut s = String::new();
     for row in &snap.rows {
         s.clear();
         match format {
-            Format::Csv => {
+            Format::Csv | Format::RawCsv => {
                 if *csv_header {
                     *csv_header = false;
                     s.push_str(output::CSV_AGG_HEADER);
                     s.push('\n');
                 }
-                output::csv_aggregate(&mut s, kind, ts, row, enricher);
+                output::csv_aggregate(&mut s, kind, ts, row, enricher, format == Format::RawCsv);
             }
             _ => output::json_aggregate(&mut s, kind, ts, row, enricher),
         }

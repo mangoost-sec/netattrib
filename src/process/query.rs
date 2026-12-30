@@ -332,7 +332,10 @@ pub fn token_user(h: &Handle, account_cache: &mut Accounts) -> Option<UserInfo> 
         super::enrich::trim_cache(account_cache, |v| v.0);
         account_cache.insert(
             sid.clone(),
-            (Instant::now() + Duration::from_secs(900), a.clone()),
+            (
+                Instant::now() + Duration::from_secs(if a.is_some() { 900 } else { 5 }),
+                a.clone(),
+            ),
         );
         a
     };

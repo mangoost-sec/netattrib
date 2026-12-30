@@ -7,7 +7,7 @@
 
 use crate::output::Reservations;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,7 +40,7 @@ impl Format {
 }
 
 const CSV_HEADER: &str = "process,pid,path,signature,signer,proto,local_ip,local_port,remote_ip,\
-remote_port,domain,domain_source,state,tcp_state,direction,peer_process,peer_pid,bytes_sent,\
+remote_port,domain,domain_source,state,tcp_state,direction,peer_process,peer_pid,bytes_coverage,bytes_sent,\
 bytes_recv,last_activity";
 
 /// `netattrib-20261021-140322` (UTC), the suggested file name.
@@ -56,27 +56,38 @@ pub fn write(
     reserved: &Reservations,
 ) -> io::Result<()> {
     reserved.check_export(path)?;
-    let mut s = String::with_capacity(256 * (rows.len() + 1));
-    match format {
-        Format::Csv => {
-            s.push_str(CSV_HEADER);
-            s.push('\n');
-            for c in rows {
-                csv_row(&mut s, c);
-                s.push('\n');
-            }
+    replace(path, reserved, |f| {
+        let mut writer = BufWriter::new(f);
+        let mut row = String::with_capacity(512);
+        match format {
+            Format::Csv => writeln!(writer, "{CSV_HEADER}")?,
+            Format::Json => writer.write_all(b"[\n")?,
         }
-        Format::Json => {
-            s.push_str("[\n");
-            for (i, c) in rows.iter().enumerate() {
-                s.push_str("  ");
-                json_row(&mut s, c);
-                s.push_str(if i + 1 < rows.len() { ",\n" } else { "\n" });
+        for (i, c) in rows.iter().enumerate() {
+            row.clear();
+            match format {
+                Format::Csv => {
+                    csv_row(&mut row, c);
+                    row.push('\n');
+                }
+                Format::Json => {
+                    if i != 0 {
+                        row.push_str(",\n");
+                    }
+                    row.push_str("  ");
+                    json_row(&mut row, c);
+                }
             }
-            s.push_str("]\n");
+            writer.write_all(row.as_bytes())?;
         }
-    }
-    replace(path, reserved, |f| f.write_all(s.as_bytes()))
+        if matches!(format, Format::Json) {
+            if !rows.is_empty() {
+                writer.write_all(b"\n")?;
+            }
+            writer.write_all(b"]\n")?;
+        }
+        writer.flush()
+    })
 }
 
 /// The temporary file is exclusively created beside the target, so rename is
@@ -124,7 +135,7 @@ fn signature_status(p: &Process) -> Option<&'static str> {
 
 fn csv_row(out: &mut String, c: &Conn) {
     let sig = c.proc.signature();
-    let fields: [String; 20] = [
+    let fields: [String; 21] = [
         c.proc.name.clone(),
         c.proc.pid.to_string(),
         c.proc.path.clone(),
@@ -150,8 +161,9 @@ fn csv_row(out: &mut String, c: &Conn) {
         c.dir.label().into(),
         peer(c).map(|p| p.name.clone()).unwrap_or_default(),
         peer(c).map(|p| p.pid.to_string()).unwrap_or_default(),
-        c.tx.to_string(),
-        c.rx.to_string(),
+        c.coverage.label().into(),
+        crate::output::csv_num(c.tx),
+        crate::output::csv_num(c.rx),
         iso8601(c.last_activity),
     ];
     for (i, f) in fields.iter().enumerate() {
@@ -188,8 +200,9 @@ fn json_row(out: &mut String, c: &Conn) {
         Some(p) => o.num("peer_pid", p.pid as u64),
         None => o.opt("peer_pid", None),
     };
-    o.num("bytes_sent", c.tx)
-        .num("bytes_recv", c.rx)
+    o.str("bytes_coverage", c.coverage.label())
+        .number("bytes_sent", c.tx)
+        .number("bytes_recv", c.rx)
         .str("last_activity", &iso8601(c.last_activity))
         .end();
 }
@@ -200,7 +213,7 @@ mod tests {
 
     #[test]
     fn header_matches_field_count_and_stem() {
-        assert_eq!(CSV_HEADER.split(',').count(), 20);
+        assert_eq!(CSV_HEADER.split(',').count(), 21);
         // 2026-10-21T14:03:22Z
         let ft = 116_444_736_000_000_000 + 1_792_591_402 * crate::util::TICKS_PER_SEC;
         assert_eq!(default_stem(ft), "netattrib-20261021-140322");

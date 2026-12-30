@@ -16,6 +16,7 @@ fn fixture() -> (Arc<Engine>, Receiver<Record>, Arc<Enricher>) {
         services: Arc::default(),
     });
     let cfg = EngineConfig {
+        coverage: crate::model::Coverage::Full,
         include_loopback: true,
         listening: false,
         inspect_binds: false,
@@ -108,7 +109,8 @@ fn stream_failures_preserve_first_error_and_drain_siblings() {
         ],
         enr,
         opts(),
-    );
+    )
+    .unwrap();
     let result = writer.join(3); // two records delivered to the writer, one upstream drop
     assert!(result.is_err());
     let error = result.unwrap_err();
@@ -145,6 +147,7 @@ fn only_stdout_broken_pipe_is_clean() {
                 enr,
                 opts(),
             )
+            .unwrap()
             .join(1);
             assert_eq!(result.is_ok(), kind == ErrorKind::BrokenPipe);
             assert!(stdout.closed());
@@ -206,6 +209,7 @@ fn writer_join_failure_names_the_destination() {
         enr,
         opts(),
     )
+    .unwrap()
     .join(1);
     assert!(result.unwrap_err().contains("audit"));
 }
@@ -224,8 +228,8 @@ fn late_summary_error_still_joins_feed_and_flushes_shutdown_close() {
         }
     }
     let (engine, rx, enr) = fixture();
-    let (tx, log_rx) = sync_channel(1);
-    let feed = crate::gui::Feed::spawn(rx, Some(tx));
+    let (tx, log_rx) = sync_channel(2);
+    let feed = crate::gui::Feed::spawn(rx, Some(tx)).unwrap();
     let (release, wait) = channel();
     let log = Destination::new("--log", Some(Path::new("audit")));
     let writer = spawn_writer(
@@ -233,11 +237,12 @@ fn late_summary_error_still_joins_feed_and_flushes_shutdown_close() {
         vec![(log.clone(), Sink::JsonLines(Box::new(Gate(wait))))],
         enr,
         opts(),
-    );
+    )
+    .unwrap();
     engine.shutdown(3);
     let weak = Arc::downgrade(&engine);
     let drain = std::thread::spawn(move || {
-        let error = crate::open_append(&Default::default())
+        let error = crate::open_append(Path::new(""), Format::JsonLines, "")
             .map(|_| ())
             .map_err(|e| format!("summary: {e}"));
         crate::finish_output(engine, Some(feed), Some(writer), error)
@@ -269,7 +274,8 @@ fn late_output_and_writer_errors_are_combined() {
         )],
         enr,
         opts(),
-    );
+    )
+    .unwrap();
     engine.shutdown(3);
     let error =
         crate::finish_output(engine, None, Some(writer), Err("late summary".into())).unwrap_err();
@@ -298,4 +304,113 @@ fn cli_reserves_primary_group_log_and_summary_before_capture() {
         let error = crate::reserve_outputs(&cli).err().unwrap();
         assert!(error.contains("conflicts"), "{error}");
     }
+}
+
+#[test]
+fn pr4_spreadsheet_and_clipboard() {
+    for prefix in ["=", "+", "-", "@", "＝", "＋", "－", "＠", "\t", "\r", "\n"] {
+        let value = format!(" {prefix}1");
+        let mut s = String::new();
+        csv_field(&mut s, &value);
+        assert!(s.trim_start_matches('"').starts_with('\''), "{s:?}");
+        assert!(!clipboard(&value).contains(['\t', '\n', '\r']));
+    }
+}
+#[test]
+fn pr4_raw_flag() {
+    use clap::Parser;
+    assert!(crate::Cli::try_parse_from(["x", "--csv", "--raw-csv"]).is_ok());
+}
+#[test]
+fn pr4_measured_zero_coverage() {
+    let (_, rx, enr) = fixture();
+    let mut s = String::new();
+    json_record(&mut s, &rx.recv().unwrap(), &enr);
+    assert!(s.contains(r#""bytes_coverage":"full""#));
+    assert!(s.contains(r#""bytes_sent":0"#));
+}
+#[test]
+fn pr4_group_text_and_single_csv_header() {
+    let (engine, _rx, enr) = fixture();
+    let snap = engine.snapshot(&top::frame_opts(SortKey::Activity, 50));
+    let path = std::env::temp_dir().join(format!("netattrib-group-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let emit = |format| {
+        crate::emit_aggregates(
+            &snap,
+            "summary",
+            3,
+            format,
+            &Destination::new("group", Some(&path)),
+            &enr,
+            &mut true,
+        )
+    };
+    emit(Format::Table).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    emit(Format::Csv).unwrap();
+    emit(Format::Csv).unwrap();
+    let csv = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(text.contains("app.exe") && !text.contains("\"process\":"));
+    assert_eq!(csv.matches(CSV_AGG_HEADER).count(), 1);
+}
+#[test]
+fn pr4_reject_bad_append() {
+    let (engine, _rx, enr) = fixture();
+    let snap = engine.snapshot(&top::frame_opts(SortKey::Activity, 50));
+    let path = std::env::temp_dir().join(format!("netattrib-tail-{}", std::process::id()));
+    for (format, tail) in [
+        (Format::Csv, "wrong,schema\n"),
+        (Format::JsonLines, "{\"x\":"),
+        (Format::JsonLines, "{}"),
+    ] {
+        std::fs::write(&path, tail).unwrap();
+        let result = crate::emit_aggregates(
+            &snap,
+            "summary",
+            3,
+            format,
+            &Destination::new("report", Some(&path)),
+            &enr,
+            &mut true,
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+    }
+}
+#[test]
+fn pr4_untrusted_terminal_data() {
+    let (engine, _, enr) = fixture();
+    let mut s = engine.snapshot(&top::frame_opts(SortKey::Activity, 50));
+    s.rows[0].name = "a\r\n\x1b[2J".into();
+    let text = top::render_summary(&s, &enr, 160);
+    assert!(!text.contains(['\r', '\x1b']));
+}
+#[test]
+fn pr4_worker_failures_are_fallible() {
+    for src in [
+        include_str!("../gui/snapshot.rs"),
+        include_str!("../dns.rs"),
+        include_str!("../process/enrich.rs"),
+        include_str!("mod.rs"),
+    ] {
+        assert!(!src.contains(".expect(\"spawn"));
+    }
+}
+
+#[test]
+fn pr4_unavailable_counts_are_not_zero() {
+    let (_, rx, enr) = fixture();
+    let mut r = rx.recv().unwrap();
+    r.coverage = crate::model::Coverage::Unavailable;
+    r.bytes_recv = None;
+    r.bytes_sent = None;
+    let mut json = String::new();
+    json_record(&mut json, &r, &enr);
+    assert!(json.contains(r#""bytes_sent":null"#));
+    let mut csv = String::new();
+    csv_record(&mut csv, &r, &enr, false);
+    assert!(csv.contains(",unavailable,,,"));
 }

@@ -353,7 +353,7 @@ pub fn error_box(msg: &str) {
 }
 
 /// Modal "Save as" dialog owned by the active window. Returns `None` when cancelled.
-pub fn save_dialog(default_name: &str, title: &str) -> Option<PathBuf> {
+pub fn save_dialog(default_name: &str, title: &str) -> Result<Option<PathBuf>, u32> {
     let filter = wide("CSV (*.csv)\0*.csv\0JSON (*.json)\0*.json\0");
     let title = wide(title);
     let mut file = vec![0u16; 32_768];
@@ -372,9 +372,12 @@ pub fn save_dialog(default_name: &str, title: &str) -> Option<PathBuf> {
     ofn.lpstrDefExt = w!("csv");
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
-        return None;
+        return match unsafe { CommDlgExtendedError() } {
+            0 => Ok(None),
+            code => Err(code),
+        };
     }
-    Some(PathBuf::from(from_wide(&file)))
+    Ok(Some(PathBuf::from(from_wide(&file))))
 }
 
 /// Modal, single-file picker. Keep shortcuts as files rather than resolving their targets.

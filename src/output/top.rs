@@ -65,7 +65,7 @@ pub fn destinations(row: &TopRow, e: &Enricher) -> String {
     for r in &row.top_remotes {
         let label = e
             .domain_for_ip(r.ip, &r.stat.passive)
-            .map(|d| d.to_string())
+            .map(|d| super::plain(&d))
             .unwrap_or_else(|| r.ip.to_string());
         match index.get(&label) {
             Some(&i) => by_label[i].1 += r.stat.conns,
@@ -161,6 +161,13 @@ pub fn render_exe_header(w: usize, out: &mut String, paint: bool) {
     out.push_str(&Painter { color: paint }.p("1;4", &line));
 }
 
+fn bytes(n: Option<u64>, coverage: crate::model::Coverage) -> String {
+    match n {
+        None => "—".into(),
+        Some(v) if coverage == crate::model::Coverage::UdpOnly => format!("U:{}", human_bytes(v)),
+        Some(v) => human_bytes(v),
+    }
+}
 pub fn render_exe_row(row: &TopRow, e: &Enricher, w: usize, out: &mut String, paint: bool) {
     let c = exe_cols(w);
     let pp = Painter { color: paint };
@@ -168,20 +175,20 @@ pub fn render_exe_row(row: &TopRow, e: &Enricher, w: usize, out: &mut String, pa
     let act = row.active.to_string();
     let mut line = format!(
         " {} {} {} {} {} {} {}",
-        pad(&row.name, c.process),
+        pad(&super::plain(&row.name), c.process),
         rpad(&pids, 6),
         rpad(&act, 5),
         rpad(&human_count(row.total), 6),
         rpad(&human_count(row.unique_remotes as u64), 4),
-        rpad(&human_bytes(row.tx), 7),
-        rpad(&human_bytes(row.rx), 7),
+        rpad(&bytes(row.tx, row.coverage), 7),
+        rpad(&bytes(row.rx, row.coverage), 7),
     );
     if c.user > 0 {
         line.push(' ');
         let u = user_display(&row.sample).unwrap_or("?");
         // DOMAIN\user -> user keeps the column readable; the full value is in exports.
         let u = u.rsplit('\\').next().unwrap_or(u);
-        line.push_str(&pad(u, c.user));
+        line.push_str(&pad(&super::plain(u), c.user));
     }
     line.push(' ');
     line.push_str(&pad(&destinations(row, e), c.dest));
@@ -192,7 +199,7 @@ pub fn render_exe_row(row: &TopRow, e: &Enricher, w: usize, out: &mut String, pa
         } else {
             row.path.as_str()
         };
-        line.push_str(&pad(&ellipsize_middle(p, c.path), c.path));
+        line.push_str(&pad(&ellipsize_middle(&super::plain(p), c.path), c.path));
     }
     let line = ellipsize_end(&line, w);
     if row.active == 0 {
@@ -245,7 +252,7 @@ fn render_live(
     for c in snap.live.iter().take(rows - 2) {
         let dom = e
             .domain_for_ip(c.key.remote.ip(), &c.passive)
-            .map(|d| d.to_string())
+            .map(|d| super::plain(&d))
             .unwrap_or_default();
         let dom = if dom.chars().count() > domain && domain > 1 {
             let n = dom.chars().count();
@@ -258,7 +265,7 @@ fn render_live(
         };
         let line = format!(
             " {} {} {} {} {} {} {} {} {} {}",
-            pad(&c.proc.name, 14),
+            pad(&super::plain(&c.proc.name), 14),
             rpad(&c.proc.pid.to_string(), 6),
             pad(c.key.proto_label(), 5),
             pad(
@@ -268,8 +275,8 @@ fn render_live(
             pad(&dom, domain),
             pad(c.state.label(), 11),
             pad(c.dir.label(), 3),
-            rpad(&human_bytes(c.tx), 7),
-            rpad(&human_bytes(c.rx), 7),
+            rpad(&bytes(c.tx, c.coverage), 7),
+            rpad(&bytes(c.rx, c.coverage), 7),
             rpad(&human_duration(now.saturating_sub(c.first_seen)), 6),
         );
         let line = ellipsize_end(&line, w);
@@ -305,7 +312,7 @@ pub fn render_frame(
         st.lost,
         st.dropped,
         sort_label(st.sort),
-        st.filter,
+        super::plain(&st.filter),
     );
     lines.push(pp.p("7", &pad(&ellipsize_end(&status, w), w)));
 
@@ -387,7 +394,7 @@ pub fn render_summary(snap: &TopSnapshot, e: &Enricher, w: usize) -> String {
                 .dns_names
                 .iter()
                 .take(8)
-                .map(|(n, c)| format!("{}({})", n, c))
+                .map(|(n, c)| format!("{}({})", super::plain(n), c))
                 .collect();
             let _ = writeln!(
                 out,
@@ -471,8 +478,9 @@ mod tests {
             total: 42,
             tcp: 40,
             udp: 2,
-            tx: 1_300_000,
-            rx: 15_000_000,
+            coverage: crate::model::Coverage::Full,
+            tx: Some(1_300_000),
+            rx: Some(15_000_000),
             unique_remotes: 3,
             remotes_overflow: 0,
             top_remotes: vec![
@@ -494,8 +502,9 @@ mod tests {
             },
             state,
             dir: Direction::Outbound,
-            tx: 4096,
-            rx: 1 << 20,
+            coverage: crate::model::Coverage::Full,
+            tx: Some(4096),
+            rx: Some(1 << 20),
             first_seen: now - 75 * TICKS_PER_SEC,
             last_activity: now,
             source: crate::model::Source::Etw,

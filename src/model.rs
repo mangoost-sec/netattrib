@@ -220,10 +220,39 @@ impl CloseReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Coverage {
+    Full,
+    UdpOnly,
+    #[default]
+    Unavailable,
+}
+impl Coverage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::UdpOnly => "udp_only",
+            Self::Unavailable => "unavailable",
+        }
+    }
+    pub fn for_proto(self, proto: Proto) -> Self {
+        if self == Self::UdpOnly && proto == Proto::Tcp {
+            Self::Unavailable
+        } else {
+            self
+        }
+    }
+    pub fn measured(self, n: u64) -> Option<u64> {
+        (self != Self::Unavailable).then_some(n)
+    }
+}
+
 /// One output record. Holds an `Arc<Process>` rather than copied strings so emission is
 /// allocation-free; late-arriving enrichment (user, hash) is read at format time.
 #[derive(Clone)]
 pub struct Record {
+    pub sequence: u64,
+    pub coverage: Coverage,
     pub enqueued: std::time::Instant,
     pub passive: Option<crate::dns::Evidence>,
     pub ts: FileTime,
@@ -232,8 +261,8 @@ pub struct Record {
     pub key: FlowKey,
     pub state: ConnState,
     pub direction: Direction,
-    pub bytes_sent: u64,
-    pub bytes_recv: u64,
+    pub bytes_sent: Option<u64>,
+    pub bytes_recv: Option<u64>,
     pub retransmits: u32,
     pub duration: u64,
     pub source: Source,

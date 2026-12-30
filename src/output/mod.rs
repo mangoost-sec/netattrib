@@ -30,6 +30,7 @@ pub enum Format {
     Table,
     JsonLines,
     Csv,
+    RawCsv,
 }
 
 pub struct Enricher {
@@ -151,6 +152,12 @@ impl<'a> Obj<'a> {
         }
         self
     }
+    pub fn number(&mut self, k: &str, n: Option<u64>) -> &mut Self {
+        match n {
+            Some(n) => self.num(k, n),
+            None => self.opt(k, None),
+        }
+    }
     pub fn num(&mut self, k: &str, v: u64) -> &mut Self {
         self.key(k);
         self.out.push_str(&v.to_string());
@@ -206,8 +213,9 @@ pub fn json_record(out: &mut String, r: &Record, e: &Enricher) {
         )
         .str("state", &state_label(r))
         .str("direction", r.direction.label())
-        .num("bytes_sent", r.bytes_sent)
-        .num("bytes_recv", r.bytes_recv)
+        .str("bytes_coverage", r.coverage.label())
+        .number("bytes_sent", r.bytes_sent)
+        .number("bytes_recv", r.bytes_recv)
         .num("retransmits", r.retransmits as u64)
         .num("duration_ms", r.duration / TICKS_PER_MS)
         .str("source", r.source.label())
@@ -230,10 +238,57 @@ pub fn json_record(out: &mut String, r: &Record, e: &Enricher) {
 }
 
 pub const CSV_HEADER: &str = "ts,event,pid,ppid,process,path,user,sid,sha256,services,proto,local_ip,local_port,\
-remote_ip,remote_port,domain,domain_source,state,direction,bytes_sent,bytes_recv,retransmits,duration_ms,source,\
+remote_ip,remote_port,domain,domain_source,state,direction,bytes_coverage,bytes_sent,bytes_recv,retransmits,duration_ms,source,\
 attribution,reason";
 
+pub fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+fn dangerous(s: &str) -> bool {
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\t' | '\r' | '\n' | '=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠'
+        ) {
+            return true;
+        }
+        if !c.is_control() && !c.is_whitespace() {
+            return false;
+        }
+    }
+    false
+}
+pub fn clipboard(s: &str) -> String {
+    let mut out = String::new();
+    if dangerous(s) {
+        out.push('\'');
+    }
+    out.push_str(
+        &s.replace('\t', "\\t")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n"),
+    );
+    out
+}
+pub fn csv_num(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_default()
+}
 pub fn csv_field(out: &mut String, s: &str) {
+    if dangerous(s) {
+        raw_field(out, &format!("'{s}"));
+    } else {
+        raw_field(out, s);
+    }
+}
+fn raw_field(out: &mut String, s: &str) {
     if s.contains([',', '"', '\n', '\r']) {
         out.push('"');
         out.push_str(&s.replace('"', "\"\""));
@@ -243,7 +298,7 @@ pub fn csv_field(out: &mut String, s: &str) {
     }
 }
 
-pub fn csv_record(out: &mut String, r: &Record, e: &Enricher) {
+pub fn csv_record(out: &mut String, r: &Record, e: &Enricher, raw: bool) {
     let p = &r.proc;
     let domain = e.domain(r);
     let remote_ip = if r.key.remote.ip().is_unspecified() {
@@ -251,7 +306,7 @@ pub fn csv_record(out: &mut String, r: &Record, e: &Enricher) {
     } else {
         r.key.remote.ip().to_string()
     };
-    let fields: [String; 26] = [
+    let fields: [String; 27] = [
         iso8601(r.ts),
         r.kind.label().into(),
         p.pid.to_string(),
@@ -275,8 +330,9 @@ pub fn csv_record(out: &mut String, r: &Record, e: &Enricher) {
             .unwrap_or_default(),
         state_label(r),
         r.direction.label().into(),
-        r.bytes_sent.to_string(),
-        r.bytes_recv.to_string(),
+        r.coverage.label().into(),
+        csv_num(r.bytes_sent),
+        csv_num(r.bytes_recv),
         r.retransmits.to_string(),
         (r.duration / TICKS_PER_MS).to_string(),
         r.source.label().into(),
@@ -287,7 +343,11 @@ pub fn csv_record(out: &mut String, r: &Record, e: &Enricher) {
         if i > 0 {
             out.push(',');
         }
-        csv_field(out, f);
+        if raw || matches!(i, 2 | 3 | 12 | 14 | 20..=23) {
+            raw_field(out, f);
+        } else {
+            csv_field(out, f);
+        }
     }
 }
 
@@ -309,8 +369,9 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
                 .opt("domain_source", domain.map(|d| d.1.label()))
                 .num("last_port", r.stat.last_port as u64)
                 .num("connections", r.stat.conns as u64)
-                .num("bytes_sent", r.stat.tx)
-                .num("bytes_recv", r.stat.rx)
+                .str("bytes_coverage", row.coverage.label())
+                .number("bytes_sent", row.coverage.measured(r.stat.tx))
+                .number("bytes_recv", row.coverage.measured(r.stat.rx))
                 .str("last_seen", &iso8601(r.stat.last))
                 .end();
             s
@@ -341,8 +402,9 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
         .num("connections", row.total)
         .num("tcp", row.tcp)
         .num("udp", row.udp)
-        .num("bytes_sent", row.tx)
-        .num("bytes_recv", row.rx)
+        .str("bytes_coverage", row.coverage.label())
+        .number("bytes_sent", row.tx)
+        .number("bytes_recv", row.rx)
         .num("unique_remotes", row.unique_remotes as u64)
         .num("remotes_untracked", row.remotes_overflow)
         .str("first_seen", &iso8601(row.first_seen))
@@ -353,10 +415,17 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
 }
 
 pub const CSV_AGG_HEADER: &str =
-    "ts,event,process,path,user,pids,active,connections,tcp,udp,bytes_sent,bytes_recv,\
+    "ts,event,process,path,user,pids,active,connections,tcp,udp,bytes_coverage,bytes_sent,bytes_recv,\
 unique_remotes,top_remotes,dns_queries,first_seen,last_seen";
 
-pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e: &Enricher) {
+pub fn csv_aggregate(
+    out: &mut String,
+    kind: &str,
+    ts: FileTime,
+    row: &TopRow,
+    e: &Enricher,
+    raw: bool,
+) {
     let p = &row.sample;
     let remotes: Vec<String> = row
         .top_remotes
@@ -375,7 +444,7 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
         .iter()
         .map(|(n, c)| format!("{}({})", n, c))
         .collect();
-    let fields: [String; 17] = [
+    let fields: [String; 18] = [
         iso8601(ts),
         kind.into(),
         row.name.clone(),
@@ -390,8 +459,9 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
         row.total.to_string(),
         row.tcp.to_string(),
         row.udp.to_string(),
-        row.tx.to_string(),
-        row.rx.to_string(),
+        row.coverage.label().into(),
+        csv_num(row.tx),
+        csv_num(row.rx),
         row.unique_remotes.to_string(),
         remotes.join(";"),
         dns.join(";"),
@@ -402,7 +472,11 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
         if i > 0 {
             out.push(',');
         }
-        csv_field(out, f);
+        if raw || matches!(i,6..=9|11..=13) {
+            raw_field(out, f);
+        } else {
+            csv_field(out, f);
+        }
     }
 }
 
@@ -414,6 +488,7 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
 /// failed join cannot erase a previous I/O error or claim buffered records.
 #[derive(Default)]
 pub struct Destination {
+    pub direct: std::sync::Mutex<Option<crate::WriterBox>>,
     name: String,
     pub path: Option<PathBuf>,
     first_error: OnceLock<(&'static str, io::Error)>,
@@ -511,6 +586,7 @@ pub enum Sink {
     Csv {
         w: Box<dyn Write + Send>,
         header: bool,
+        raw: bool,
     },
 }
 
@@ -527,13 +603,13 @@ impl Sink {
                 buf.push('\n');
                 w.write_all(buf.as_bytes())
             }
-            Sink::Csv { w, header } => {
+            Sink::Csv { w, header, raw } => {
                 if !*header {
                     *header = true;
                     buf.push_str(CSV_HEADER);
                     buf.push('\n');
                 }
-                csv_record(buf, r, e);
+                csv_record(buf, r, e, *raw);
                 buf.push('\n');
                 w.write_all(buf.as_bytes())
             }
@@ -560,6 +636,21 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub fn finish(self, offered: u64, gui: bool) -> Result<(), String> {
+        if gui {
+            let start = Instant::now();
+            while !self.join.is_finished() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(
+                        "GUI log did not drain within 5 seconds; pending records may be lost"
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.join(offered)
+    }
     pub fn join(self, offered: u64) -> Result<(), String> {
         let failed = self.join.join().is_err();
         let mut result = Ok(());
@@ -580,7 +671,7 @@ pub fn spawn_writer(
     mut sinks: Vec<(Arc<Destination>, Sink)>,
     enr: Arc<Enricher>,
     opts: WriterOpts,
-) -> Writer {
+) -> Result<Writer, String> {
     let destinations = sinks.iter().map(|(d, _)| d.clone()).collect();
     let join = std::thread::Builder::new()
         .name("writer".into())
@@ -654,8 +745,8 @@ pub fn spawn_writer(
                 dest.flush(|| sink.flush());
             }
         })
-        .expect("spawn writer thread");
-    Writer { join, destinations }
+        .map_err(|e| format!("cannot start writer: {e}"))?;
+    Ok(Writer { join, destinations })
 }
 
 #[cfg(test)]
@@ -681,8 +772,8 @@ mod tests {
 
     #[test]
     fn csv_header_matches_field_count() {
-        assert_eq!(CSV_HEADER.split(',').count(), 26);
-        assert_eq!(CSV_AGG_HEADER.split(',').count(), 17);
+        assert_eq!(CSV_HEADER.split(',').count(), 27);
+        assert_eq!(CSV_AGG_HEADER.split(',').count(), 18);
     }
 }
 

@@ -255,7 +255,7 @@ impl StreamTable {
         if let Some(svc) = e.services(p) {
             name = format!("{}:{}", name, svc);
         }
-        plain.push(pad(&name, l.process));
+        plain.push(pad(&super::plain(&name), l.process));
         plain.push(rpad(&p.pid.to_string(), PID));
         if l.path > 0 {
             let path = if p.path.is_empty() {
@@ -263,7 +263,7 @@ impl StreamTable {
             } else {
                 p.path.as_str()
             };
-            plain.push(pad(&ellipsize_middle(path, l.path), l.path));
+            plain.push(pad(&ellipsize_middle(&super::plain(path), l.path), l.path));
         }
         plain.push(pad(proto_label(r), PROTO));
         if l.local > 0 {
@@ -289,7 +289,10 @@ impl StreamTable {
         plain.push(pad(&ellipsize_middle(&remote, l.remote), l.remote));
         if l.domain > 0 {
             let dom = e.domain(r).map(|d| d.0.to_string()).unwrap_or_default();
-            plain.push(pad(&ellipsize_start(&dom, l.domain), l.domain));
+            plain.push(pad(
+                &ellipsize_start(&super::plain(&dom), l.domain),
+                l.domain,
+            ));
         }
         let state = state_label(r);
         plain.push(match r.kind {
@@ -300,14 +303,9 @@ impl StreamTable {
             plain.push(pad(r.direction.label(), DIR));
         }
         if l.bytes {
-            let b = if r.bytes_sent + r.bytes_recv > 0 {
-                format!(
-                    "{}/{}",
-                    human_bytes(r.bytes_sent),
-                    human_bytes(r.bytes_recv)
-                )
-            } else {
-                String::new()
+            let b = match (r.bytes_sent, r.bytes_recv) {
+                (Some(tx), Some(rx)) => format!("{}/{}", human_bytes(tx), human_bytes(rx)),
+                _ => "—".to_owned(),
             };
             plain.push(rpad(&b, BYTES));
         }

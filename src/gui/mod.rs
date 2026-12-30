@@ -113,7 +113,7 @@ pub fn run(
     info: Info,
 ) -> Result<(), String> {
     let shared = Shared::default();
-    let control = Arc::new(Control::new(KEEP_HISTORY));
+    let control = Arc::new(Control::new(KEEP_HISTORY, engine.counters.sequence.clone()));
     let repaint = Arc::new(OnceLock::new());
     let sampler = snapshot::spawn_sampler(
         engine,
@@ -122,7 +122,7 @@ pub fn run(
         shared.clone(),
         control.clone(),
         repaint.clone(),
-    );
+    )?;
     // Window geometry and settings persist; see settings.rs for where.
     let portable = settings::portable_file();
     let settings_file = settings::location(portable.as_deref());
@@ -158,7 +158,9 @@ pub fn run(
         }),
     );
     console::request_stop();
-    let _ = sampler.join();
+    sampler
+        .join()
+        .map_err(|_| "GUI sampler panicked".to_string())?;
     result.map_err(|e| format!("cannot open the GUI window: {}", e))
 }
 
@@ -440,6 +442,7 @@ struct App {
     rows: Vec<usize>,
     message: Option<(String, bool, Instant)>,
     /// Messages from background work (the VirusTotal hash lookup), shown like `message`.
+    export_worker: Option<std::thread::JoinHandle<()>>,
     notice_tx: Sender<(String, bool)>,
     notice_rx: Receiver<(String, bool)>,
     /// Where settings are kept (shown in the capture status tooltip).
@@ -507,6 +510,7 @@ impl App {
             rows_key: None,
             rows: Vec::new(),
             message: None,
+            export_worker: None,
             notice_tx,
             notice_rx,
             settings_file,
@@ -840,7 +844,7 @@ impl App {
         };
         self.status_w = restart.1;
         if export {
-            self.export();
+            self.export(ui.ctx());
         }
         self.restart |= restart.0;
     }
@@ -888,7 +892,11 @@ impl App {
         }
         ui.separator();
         let export = ui
-            .button(t("Export…", "Экспорт…"))
+            .add_enabled(
+                self.center_view == CenterView::Connections
+                    && self.export_worker.as_ref().is_none_or(|w| w.is_finished()),
+                egui::Button::new(t("Export…", "Экспорт…")),
+            )
             .on_hover_text(t(
                 "Save the rows shown in the table as CSV or JSON",
                 "Сохранить отображаемые строки в CSV или JSON",
@@ -921,37 +929,63 @@ impl App {
         export
     }
 
-    fn export(&mut self) {
+    fn export(&mut self, ctx: &egui::Context) {
         let lang = self.language;
-        let Some(path) = native::save_dialog(
+        let snap = self.snap.clone();
+        let indices = self.rows.clone();
+        let info = self.info.clone();
+        let path = match native::save_dialog(
             &format!("{}.csv", export::default_stem(crate::util::now())),
             lang.text("Export connections", "Экспорт соединений"),
-        ) else {
-            return;
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(code) => {
+                self.notify(
+                    tr!(
+                        lang,
+                        "Save dialog failed ({code})",
+                        "Ошибка диалога сохранения ({code})"
+                    ),
+                    true,
+                );
+                return;
+            }
         };
-        let format = export::Format::for_path(&path);
-        let rows: Vec<&Conn> = self.rows.iter().map(|&i| &self.snap.conns[i]).collect();
-        let n = rows.len();
-        match export::write(&path, format, &rows, &self.info.reserved) {
-            Ok(()) => self.notify(
-                tr!(
-                    lang,
-                    "Exported {n} rows as {} to {}",
-                    "Экспортировано строк: {n}; формат: {}; файл: {}",
-                    format.label(),
-                    path.display()
-                ),
-                false,
-            ),
-            Err(e) => self.notify(
-                tr!(
-                    lang,
-                    "Export to {} failed: {e}",
-                    "Не удалось экспортировать в {}: {e}",
-                    path.display()
-                ),
-                true,
-            ),
+        let ctx = ctx.clone();
+        let notice = self.notice_tx.clone();
+        match std::thread::Builder::new()
+            .name("gui-export".into())
+            .spawn(move || {
+                let format = export::Format::for_path(&path);
+                let n = indices.len();
+                let rows: Vec<_> = indices.iter().map(|&i| &snap.conns[i]).collect();
+                let message = match export::write(&path, format, &rows, &info.reserved) {
+                    Ok(()) => (
+                        tr!(
+                            lang,
+                            "Exported {n} rows as {} to {}",
+                            "Экспортировано строк: {n}; формат: {}; файл: {}",
+                            format.label(),
+                            path.display()
+                        ),
+                        false,
+                    ),
+                    Err(e) => (
+                        tr!(
+                            lang,
+                            "Export to {} failed: {e}",
+                            "Не удалось экспортировать в {}: {e}",
+                            path.display()
+                        ),
+                        true,
+                    ),
+                };
+                let _ = notice.send(message);
+                ctx.request_repaint();
+            }) {
+            Ok(w) => self.export_worker = Some(w),
+            Err(e) => self.notify(e.to_string(), true),
         }
     }
 
@@ -1027,6 +1061,9 @@ impl App {
                     "Events and real-time buffers lost before delivery",
                     "События, отброшенные ядром до доставки",
                 ));
+            }
+            if s.log_dropped > 0 {
+                ui.colored_label(lost_color, format!("log: -{}", s.log_dropped));
             }
             if s.dropped > 0 {
                 ui.separator();
@@ -1404,7 +1441,7 @@ impl App {
                             ui.add(egui::Label::new(styled(s).monospace()).selectable(false));
                         });
                     };
-                    let bytes = |n: u64| bytes_text(self.bytes_known(c), n);
+                    let bytes = |n: Option<u64>| bytes_text(self.bytes_known(c), n);
 
                     for i in order {
                         row.col(|ui| match COLUMNS[i].0 {
@@ -1811,10 +1848,13 @@ impl App {
             .iter()
             .map(|&i| match COLUMNS[i].0 {
                 // Raw byte counts, blank where nothing is counted.
-                Col::Sent if known => c.tx.to_string(),
-                Col::Recv if known => c.rx.to_string(),
+                Col::Sent if known => crate::output::csv_num(c.tx),
+                Col::Recv if known => crate::output::csv_num(c.rx),
                 Col::Sent | Col::Recv => String::new(),
-                col => cell_text(c, col, known, self.language),
+                col @ (Col::Pid | Col::LocalPort | Col::RemotePort) => {
+                    cell_text(c, col, known, self.language)
+                }
+                col => crate::output::clipboard(&cell_text(c, col, known, self.language)),
             })
             .collect::<Vec<_>>()
             .join("\t")
@@ -2342,12 +2382,10 @@ fn cell_text(c: &Conn, col: Col, bytes_known: bool, lang: Language) -> String {
 }
 
 /// B/KB/MB/GB, or `—` where nothing is counted.
-fn bytes_text(known: bool, n: u64) -> String {
-    if known {
-        fmt_bytes(n)
-    } else {
-        "—".into()
-    }
+fn bytes_text(known: bool, n: Option<u64>) -> String {
+    n.filter(|_| known)
+        .map(fmt_bytes)
+        .unwrap_or_else(|| "—".into())
 }
 
 /// Wide enough for the tree and every column at its default width, within the work area.
@@ -2582,6 +2620,9 @@ fn process_tooltip(ui: &mut egui::Ui, node: &Node, lang: Language) {
 fn signature_line(ui: &mut egui::Ui, p: &Process, lang: Language) {
     let t = |en, ru| lang.text(en, ru);
     match p.signature.get() {
+        None if !p.included() => {
+            ui.weak(t("Signature: not collected", "Подпись: не собиралась"));
+        }
         None => {
             ui.weak(t("Signature: checking…", "Проверка подписи…"));
         }
@@ -2889,7 +2930,9 @@ mod tests {
             c.domain = enr.dns.lookup(c.key.remote.ip(), c.proc.pid);
         }
         for (c, tx) in conns.iter_mut().zip([10, 500, 1, 7, 7, 3, 3, 40]) {
-            c.tx = tx;
+            c.tx = Some(tx);
+            c.rx = Some(0);
+            c.coverage = crate::model::Coverage::Full;
         }
         finish_rows(&mut conns);
         let (nodes, roots, preorder, index) = b.finish();
@@ -2926,7 +2969,13 @@ mod tests {
             poll_ms: 250,
             filter: "all".into(),
         };
-        let mut app = App::new(shared, Arc::new(Control::new(false)), info, None, None);
+        let mut app = App::new(
+            shared,
+            Arc::new(Control::new(false, Default::default())),
+            info,
+            None,
+            None,
+        );
         app.active = vec![1; snap.procs.len()];
         app.external = vec![1; snap.procs.len()];
         let mut output = egui::Context::default().run_ui(
@@ -3304,7 +3353,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_from_token_or_session() {
+    fn pr4_accounts_require_sid() {
         use crate::filter::Filter;
         use crate::model::Attribution;
         use crate::process::query::UserInfo;
@@ -3342,14 +3391,12 @@ mod tests {
             Account::Other
         );
         // Token unreadable: a live system process (csrss in the user's session, say).
-        assert_eq!(of(&make(5, 1, Some(None))), Account::System);
-        // Not looked up yet: decided by the session.
-        assert_eq!(of(&make(6, 0, None)), Account::System);
-        assert_eq!(of(&make(7, 1, None)), Account::User);
-        // Exited before its token could be read: the session again, not "system".
+        assert!(!Scope::System.admits(of(&make(5, 1, Some(None)))));
+        assert_eq!(of(&make(6, 0, None)), Account::Unknown);
+        assert_eq!(of(&make(7, 1, None)), Account::Unknown);
         let gone = make(8, 1, Some(None));
         gone.mark_exited(100);
-        assert_eq!(of(&gone), Account::User);
+        assert_eq!(of(&gone), Account::Unknown);
     }
 
     #[test]
@@ -3543,4 +3590,11 @@ mod tests {
         assert_eq!(fmt_bytes(150 * 1024 * 1024), "150 MB");
         assert_eq!(fmt_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
     }
+}
+
+#[test]
+fn pr4_dialog_and_export_worker() {
+    let src = include_str!("native.rs");
+    assert!(src.contains("Result<Option<PathBuf>, u32>"));
+    assert!(include_str!("mod.rs").contains(concat!(".name(\"gui-", "export")));
 }
