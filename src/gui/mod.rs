@@ -42,7 +42,7 @@ use crate::dns::DomainSource;
 use crate::model::{FlowKey, Proto};
 use crate::output::{user_display, Enricher};
 use crate::process::hash::Sha256Provider;
-use crate::process::signature::{Signature, Via};
+use crate::process::signature::{Invalid, Signature, Verification, Via};
 use crate::process::Process;
 use crate::util::{human_count, human_duration, iso8601, TICKS_PER_SEC};
 use autofilter::ColumnFilter;
@@ -59,6 +59,7 @@ pub use snapshot::Feed;
 
 /// Startup facts for the capture status indicator.
 pub struct Info {
+    pub reserved: crate::output::Reservations,
     pub etw: bool,
     /// TCP byte counters are captured (ETW without `--no-bytes`).
     pub tcp_bytes: bool,
@@ -931,7 +932,7 @@ impl App {
         let format = export::Format::for_path(&path);
         let rows: Vec<&Conn> = self.rows.iter().map(|&i| &self.snap.conns[i]).collect();
         let n = rows.len();
-        match export::write(&path, format, &rows) {
+        match export::write(&path, format, &rows, &self.info.reserved) {
             Ok(()) => self.notify(
                 tr!(
                     lang,
@@ -2251,21 +2252,21 @@ fn row_counts(snap: &Snapshot, hide_noise: bool) -> RowCounts {
 }
 
 /// The image's signature, when it is missing or does not verify.
-fn untrusted(p: &Process) -> Option<&Signature> {
+fn untrusted(p: &Process) -> Option<&Verification> {
     p.signature().filter(|s| s.is_untrusted())
 }
 
 /// Unsigned: a caution. A signature that fails to verify: an error.
-fn signature_color(v: &egui::Visuals, sig: &Signature) -> Color32 {
-    match sig {
-        Signature::Invalid { .. } => v.error_fg_color,
+fn signature_color(v: &egui::Visuals, sig: &Verification) -> Color32 {
+    match sig.0 {
+        Err(_) => v.error_fg_color,
         _ => v.warn_fg_color,
     }
 }
 
-fn signature_warning(sig: &Signature, lang: Language) -> String {
-    match sig {
-        Signature::Invalid { reason, .. } => tr!(
+fn signature_warning(sig: &Verification, lang: Language) -> String {
+    match &sig.0 {
+        Err(Invalid { reason, .. }) => tr!(
             lang,
             "Invalid signature ({reason}), and this process talks to internet addresses",
             "Недействительная подпись ({reason}); процесс обращается к адресам в Интернете",
@@ -2588,13 +2589,10 @@ fn signature_line(ui: &mut egui::Ui, p: &Process, lang: Language) {
         None => {
             ui.weak(t("Signature: checking…", "Проверка подписи…"));
         }
-        Some(None) => {
-            ui.weak(t(
-                "Signature: the file cannot be read",
-                "Подпись: не удалось прочитать файл",
-            ));
+        Some(None | Some(Verification(Ok(Signature::Unavailable)))) => {
+            ui.weak(t("Signature: unavailable", "Подпись: недоступно"));
         }
-        Some(Some(Signature::Signed { signer, via })) => {
+        Some(Some(Verification(Ok(Signature::Signed { signer, via })))) => {
             ui.label(tr!(
                 lang,
                 "Signed by {signer}{}",
@@ -2602,17 +2600,16 @@ fn signature_line(ui: &mut egui::Ui, p: &Process, lang: Language) {
                 match via {
                     Via::File => "",
                     Via::Catalog => t(" (catalog)", " (каталог)"),
-                    Via::Package => t(" (app package)", " (пакет приложения)"),
                 }
             ));
         }
-        Some(Some(sig @ Signature::Unsigned)) => {
+        Some(Some(sig @ Verification(Ok(Signature::Unsigned)))) => {
             ui.colored_label(
                 signature_color(ui.visuals(), sig),
                 t("Not signed", "Нет подписи"),
             );
         }
-        Some(Some(sig @ Signature::Invalid { reason, signer })) => {
+        Some(Some(sig @ Verification(Err(Invalid { reason, signer })))) => {
             let text = match signer {
                 Some(s) => tr!(
                     lang,
@@ -2915,9 +2912,13 @@ mod tests {
         let (snap, procs) = fixture();
         let index = snap.index[&ident(&procs[6])];
         let node = &snap.procs[index];
-        let _ = node.proc.signature.set(Some(Signature::Unsigned));
+        let _ = node
+            .proc
+            .signature
+            .set(Some(Verification(Ok(Signature::Unsigned))));
         let shared = Shared::default();
         let info = Info {
+            reserved: Default::default(),
             etw: false,
             tcp_bytes: false,
             hash_images: false,
@@ -2960,6 +2961,7 @@ mod tests {
     #[test]
     fn elevated_capture_status_stays_on_one_line_in_both_languages() {
         let info = Info {
+            reserved: Default::default(),
             etw: true,
             tcp_bytes: true,
             hash_images: false,
@@ -3381,25 +3383,42 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_signature_is_exported_without_an_unsigned_warning() {
+        let (snap, _) = fixture();
+        let row = &snap.conns[0];
+        row.proc
+            .signature
+            .set(Some(Verification(Ok(Signature::Unavailable))))
+            .unwrap();
+        assert!(untrusted(&row.proc).is_none());
+        let path =
+            std::env::temp_dir().join(format!("netattrib-verdict-{}.json", std::process::id()));
+        export::write(&path, export::Format::Json, &[row], &Default::default()).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(json.contains(r#""signature":"unavailable""#), "{json}");
+    }
+
+    #[test]
     fn unsigned_images_with_internet_connections_are_flagged() {
         let (snap, procs) = fixture();
         let by = |name: &str| procs.iter().find(|p| p.name == name).unwrap();
-        let sign = |name: &str, sig: Signature| by(name).signature.set(Some(sig)).unwrap();
-        sign("WINWORD.EXE", Signature::Unsigned);
+        let sign = |name: &str, sig| by(name).signature.set(Some(Verification(sig))).unwrap();
+        sign("WINWORD.EXE", Ok(Signature::Unsigned));
         sign(
             "svchost.exe",
-            Signature::Signed {
+            Ok(Signature::Signed {
                 signer: "Microsoft Windows".into(),
                 via: Via::Catalog,
-            },
+            }),
         );
-        sign("curl.exe", Signature::Unsigned);
+        sign("curl.exe", Ok(Signature::Unsigned));
         sign(
             "xray.exe",
-            Signature::Invalid {
+            Err(Invalid {
                 reason: "the file was modified after it was signed",
                 signer: None,
-            },
+            }),
         );
         let counts = row_counts(&snap, true);
         let node = |name: &str| snap.index[&ident(by(name))];

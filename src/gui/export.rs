@@ -2,11 +2,14 @@
 //! Field names follow the `--json-lines` / `--csv` record schema; byte counters are raw.
 //! `state` is what the table shows (`PROXY/LOCAL` for loopback), `tcp_state` the TCP state, and
 //! `peer_process` / `peer_pid` the local process at the other end of a loopback connection.
-//! `signature` is `signed`, `unsigned` or `invalid` (empty while unchecked or unreadable) and
+//! `signature` is `signed`, `unsigned`, `invalid` or `unavailable` (empty while unchecked) and
 //! `signer` the certificate's subject name.
 
-use std::io::Write;
+use crate::output::Reservations;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::snapshot::Conn;
 use crate::output::{csv_field, Obj};
@@ -46,7 +49,13 @@ pub fn default_stem(now: FileTime) -> String {
     format!("netattrib-{}-{}", &digits[..8], &digits[8..14])
 }
 
-pub fn write(path: &Path, format: Format, rows: &[&Conn]) -> std::io::Result<()> {
+pub fn write(
+    path: &Path,
+    format: Format,
+    rows: &[&Conn],
+    reserved: &Reservations,
+) -> io::Result<()> {
+    reserved.check_export(path)?;
     let mut s = String::with_capacity(256 * (rows.len() + 1));
     match format {
         Format::Csv => {
@@ -67,9 +76,35 @@ pub fn write(path: &Path, format: Format, rows: &[&Conn]) -> std::io::Result<()>
             s.push_str("]\n");
         }
     }
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(s.as_bytes())?;
-    f.flush()
+    replace(path, reserved, |f| f.write_all(s.as_bytes()))
+}
+
+/// The temporary file is exclusively created beside the target, so rename is
+/// a same-volume replacement. Never truncate or remove the destination first.
+fn replace(
+    path: &Path,
+    reserved: &Reservations,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".netattrib-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    reserved.check_export(&temp)?;
+    let mut f = File::create_new(&temp)?;
+    let written = write(&mut f)
+        .and_then(|_| f.flush())
+        .and_then(|_| f.sync_all());
+    drop(f);
+    let result = written
+        .and_then(|_| reserved.check_export(path))
+        .and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn remote_ip(c: &Conn) -> Option<String> {
@@ -81,13 +116,19 @@ fn peer(c: &Conn) -> Option<&Process> {
     c.link.as_ref().and_then(|l| l.peer.as_deref())
 }
 
+fn signature_status(p: &Process) -> Option<&'static str> {
+    p.signature
+        .get()
+        .map(|s| s.as_ref().map_or("unavailable", |s| s.status()))
+}
+
 fn csv_row(out: &mut String, c: &Conn) {
     let sig = c.proc.signature();
     let fields: [String; 20] = [
         c.proc.name.clone(),
         c.proc.pid.to_string(),
         c.proc.path.clone(),
-        sig.map(|s| s.status().to_string()).unwrap_or_default(),
+        signature_status(&c.proc).unwrap_or_default().into(),
         sig.and_then(|s| s.signer())
             .map(str::to_string)
             .unwrap_or_default(),
@@ -130,7 +171,7 @@ fn json_row(out: &mut String, c: &Conn) {
             "path",
             (!c.proc.path.is_empty()).then_some(c.proc.path.as_str()),
         )
-        .opt("signature", sig.map(|s| s.status()))
+        .opt("signature", signature_status(&c.proc))
         .opt("signer", sig.and_then(|s| s.signer()))
         .str("proto", c.key.proto_label())
         .str("local_ip", &c.key.local.ip().to_string())
@@ -165,5 +206,62 @@ mod tests {
         assert_eq!(default_stem(ft), "netattrib-20261021-140322");
         assert_eq!(Format::for_path(Path::new("a.JSON")), Format::Json);
         assert_eq!(Format::for_path(Path::new("a.csv")), Format::Csv);
+    }
+}
+
+#[cfg(test)]
+mod safety {
+    use super::*;
+    use crate::output::Reservations;
+    use std::{fs, io};
+
+    #[test]
+    fn cli_and_export_reject_aliases_and_reserved_missing_files() {
+        let dir = std::env::temp_dir().join(format!("netattrib-reserved-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("live.log");
+        let other = dir.join("alias.log");
+        let summary = dir.join("later.json");
+        fs::write(&log, "open\n").unwrap();
+        fs::hard_link(&log, &other).unwrap();
+        let reserved = Reservations::new([&log, &summary]).unwrap();
+        for (original, alias) in [
+            (&log, log.clone()),
+            (&log, other),
+            (&log, dir.join(r"sub\..\LIVE.LOG")),
+            (&summary, dir.join("LATER.json")),
+        ] {
+            assert!(Reservations::new([original, &alias]).is_err());
+            assert!(write(&alias, Format::Json, &[], &reserved).is_err());
+        }
+        assert_eq!(fs::read_to_string(&log).unwrap(), "open\n");
+        let mut active = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let moved = dir.join("moved.log");
+        fs::rename(&log, &moved).unwrap();
+        assert!(write(&moved, Format::Json, &[], &reserved).is_err());
+        active.write_all(b"close\n").unwrap();
+        drop(active);
+        assert_eq!(fs::read_to_string(moved).unwrap(), "open\nclose\n");
+        assert!(!summary.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_export_preserves_original_and_removes_partial_temp() {
+        let dir = std::env::temp_dir().join(format!("netattrib-replace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("export.json");
+        fs::write(&target, "original").unwrap();
+        let result = replace(&target, &Reservations::default(), |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        write(&target, Format::Json, &[], &Reservations::default()).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "[\n]\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

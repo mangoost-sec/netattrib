@@ -255,8 +255,10 @@ impl Feed {
         Feed { closed, join }
     }
 
-    pub fn join(self) {
-        let _ = self.join.join();
+    pub fn join(self) -> Result<(), String> {
+        self.join
+            .join()
+            .map_err(|_| "GUI output feed panicked".into())
     }
 }
 

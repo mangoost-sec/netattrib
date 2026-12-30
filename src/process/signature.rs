@@ -3,22 +3,21 @@
 //! Most Windows binaries carry no embedded signature: they are listed, by hash, in a signed
 //! security catalog. A file without an embedded signature is therefore looked up in the
 //! catalogs before it is called unsigned; the signer of a catalog-signed file is the catalog's
-//! ("Microsoft Windows"). Packaged (MSIX / Store) apps sign the package instead of each file,
-//! so an image under `WindowsApps` takes the signature status of its package.
+//! ("Microsoft Windows"). Package origin is not evidence about the file being checked.
 //!
 //! Verification never touches the network: revocation is not checked, and certificates or CRLs
 //! not already cached are not fetched (netattrib must not add traffic of its own).
 
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
 
+use crate::util::{from_wide, wide};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CERT_E_CHAINING, CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT,
-    CERT_E_UNTRUSTEDTESTROOT, CRYPT_E_SECURITY_SETTINGS, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
-    TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED,
+    CERT_E_UNTRUSTEDTESTROOT, CRYPT_E_SECURITY_SETTINGS, ERROR_NOT_FOUND, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE,
+    TRUST_E_SUBJECT_NOT_TRUSTED,
 };
 use windows_sys::Win32::Security::Cryptography::Catalog::{
     CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
@@ -35,27 +34,27 @@ use windows_sys::Win32::Security::WinTrust::{
     WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
     WTD_UICONTEXT_EXECUTE, WTD_UI_NONE,
 };
-use windows_sys::Win32::Storage::Packaging::Appx::{
-    GetStagedPackageOrigin, PackageOrigin, PackageOrigin_DeveloperSigned,
-    PackageOrigin_DeveloperUnsigned, PackageOrigin_Inbox, PackageOrigin_LineOfBusiness,
-    PackageOrigin_Store, PackageOrigin_Unknown, PackageOrigin_Unsigned,
-};
-
-use crate::util::{from_wide, wide};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signature {
     /// A valid signature chaining to a trusted root.
     Signed { signer: String, via: Via },
-    /// No embedded signature, catalog entry or signed package.
+    /// Both embedded and catalog checks completed and found no signature.
     Unsigned,
-    /// A signature that does not verify: the file was modified, the certificate is revoked,
-    /// expired (and the signature not timestamped), or does not chain to a trusted root.
-    Invalid {
-        reason: &'static str,
-        signer: Option<String>,
-    },
+    /// A check could not be completed. This is not a negative result.
+    Unavailable,
 }
+
+/// A positive verification failure (e.g. tampering) is not an operational
+/// failure. Keep the existing diagnostic and warning separate from the verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invalid {
+    pub reason: &'static str,
+    pub signer: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verification(pub Result<Signature, Invalid>);
 
 /// Where a valid signature was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,53 +63,57 @@ pub enum Via {
     File,
     /// A security catalog listing the file's hash.
     Catalog,
-    /// The signed MSIX / AppX package the file belongs to.
-    Package,
 }
 
-impl Signature {
-    /// Unsigned or invalid: the processes worth a second look when they talk to the internet.
+impl Verification {
     pub fn is_untrusted(&self) -> bool {
-        !matches!(self, Signature::Signed { .. })
+        matches!(self.0, Ok(Signature::Unsigned) | Err(_))
     }
 
-    /// `signed` / `unsigned` / `invalid` (exports).
     pub fn status(&self) -> &'static str {
-        match self {
-            Signature::Signed { .. } => "signed",
-            Signature::Unsigned => "unsigned",
-            Signature::Invalid { .. } => "invalid",
+        match self.0 {
+            Ok(Signature::Signed { .. }) => "signed",
+            Ok(Signature::Unsigned) => "unsigned",
+            Ok(Signature::Unavailable) => "unavailable",
+            Err(_) => "invalid",
         }
     }
 
     pub fn signer(&self) -> Option<&str> {
-        match self {
-            Signature::Signed { signer, .. } => Some(signer),
-            Signature::Invalid { signer, .. } => signer.as_deref(),
-            Signature::Unsigned => None,
+        match &self.0 {
+            Ok(Signature::Signed { signer, .. }) => Some(signer),
+            Err(invalid) => invalid.signer.as_deref(),
+            _ => None,
         }
     }
 }
 
-/// Verifies `path`; `None` when the file cannot be opened (gone, or access denied).
-pub fn verify(path: &str) -> Option<Signature> {
-    let file = File::open(path).ok()?;
+pub fn verify(path: &str) -> Verification {
+    let Ok(file) = File::open(path) else {
+        return Verification(Ok(Signature::Unavailable));
+    };
     let h = file.as_raw_handle() as HANDLE;
     let wpath = wide(path);
     let embedded = check_embedded(&wpath, h);
-    if !matches!(
-        embedded.result,
-        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN
-    ) {
-        return Some(classify(embedded, Via::File));
+    if embedded.result != TRUST_E_NOSIGNATURE {
+        return classify(embedded, Via::File);
     }
-    // SHA-256 catalogs first (Windows 8 and later), then the older SHA-1 ones.
+    verify_catalogs(|alg| check_catalog(&wpath, h, alg))
+}
+
+fn verify_catalogs(
+    mut lookup: impl FnMut(&str) -> Result<Option<Outcome>, &'static str>,
+) -> Verification {
+    // A positive match is sufficient, but a negative needs both hash algorithms.
+    let mut verdict = Signature::Unsigned;
     for alg in ["SHA256", "SHA1"] {
-        if let Some(outcome) = check_catalog(&wpath, h, alg) {
-            return Some(classify(outcome, Via::Catalog));
+        match lookup(alg) {
+            Ok(Some(outcome)) => return classify(outcome, Via::Catalog),
+            Ok(None) => {}
+            Err(_) => verdict = Signature::Unavailable,
         }
     }
-    Some(check_package(path).unwrap_or(Signature::Unsigned))
+    Verification(Ok(verdict))
 }
 
 struct Outcome {
@@ -118,16 +121,13 @@ struct Outcome {
     signer: Option<String>,
 }
 
-fn classify(o: Outcome, via: Via) -> Signature {
+fn classify(o: Outcome, via: Via) -> Verification {
     let reason = match o.result {
         0 => {
-            return Signature::Signed {
+            return Verification(Ok(Signature::Signed {
                 signer: o.signer.unwrap_or_else(|| "unknown signer".into()),
                 via,
-            }
-        }
-        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => {
-            return Signature::Unsigned
+            }))
         }
         TRUST_E_BAD_DIGEST => "the file was modified after it was signed",
         CERT_E_REVOKED => "the signing certificate was revoked",
@@ -138,88 +138,12 @@ fn classify(o: Outcome, via: Via) -> Signature {
         TRUST_E_EXPLICIT_DISTRUST => "the signer is explicitly distrusted",
         CRYPT_E_SECURITY_SETTINGS => "the signature is blocked by local security policy",
         TRUST_E_SUBJECT_NOT_TRUSTED => "the subject is not trusted",
-        _ => "the signature does not verify",
+        _ => return Verification(Ok(Signature::Unavailable)),
     };
-    Signature::Invalid {
+    Verification(Err(Invalid {
         reason,
         signer: o.signer,
-    }
-}
-
-/// An image inside an installed MSIX / AppX package (`...\WindowsApps\<full name>\...`).
-/// `AppxSignature.p7x` signs the package's block map, which hashes every file. Windows checked
-/// it when it staged the package and only the system can write under `WindowsApps`, so the
-/// staged origin says whether the file is signed. `None`: not a staged package.
-fn check_package(path: &str) -> Option<Signature> {
-    const DIR: &str = r"\windowsapps\";
-    // ASCII lower-casing keeps byte offsets, so `at` indexes `path` too.
-    let at = path.to_ascii_lowercase().find(DIR)? + DIR.len();
-    let full_name = path[at..].split('\\').next().filter(|n| !n.is_empty())?;
-    let mut origin: PackageOrigin = PackageOrigin_Unknown;
-    if unsafe { GetStagedPackageOrigin(wide(full_name).as_ptr(), &mut origin) } != 0 {
-        return None;
-    }
-    let signed = [
-        PackageOrigin_Inbox,
-        PackageOrigin_Store,
-        PackageOrigin_LineOfBusiness,
-        PackageOrigin_DeveloperSigned,
-    ];
-    if signed.contains(&origin) {
-        let manifest = Path::new(&path[..at])
-            .join(full_name)
-            .join("AppxManifest.xml");
-        let signer = std::fs::read_to_string(manifest)
-            .ok()
-            .and_then(|m| package_publisher(&m))
-            .unwrap_or_else(|| "package publisher".into());
-        Some(Signature::Signed {
-            signer,
-            via: Via::Package,
-        })
-    } else if [PackageOrigin_Unsigned, PackageOrigin_DeveloperUnsigned].contains(&origin) {
-        Some(Signature::Unsigned)
-    } else {
-        None
-    }
-}
-
-/// The manifest's `<PublisherDisplayName>` (Store apps' certificate subject is a GUID), else the
-/// CN of the `<Identity Publisher="...">` distinguished name. Both are covered by the package
-/// signature.
-fn package_publisher(manifest: &str) -> Option<String> {
-    let between = |s: &str, open: &str, close: &str| -> Option<String> {
-        let start = s.find(open)? + open.len();
-        let len = s[start..].find(close)?;
-        Some(xml_unescape(s[start..start + len].trim()))
-    };
-    if let Some(name) = between(
-        manifest,
-        "<PublisherDisplayName>",
-        "</PublisherDisplayName>",
-    ) {
-        if !name.is_empty() && !name.starts_with("ms-resource:") {
-            return Some(name);
-        }
-    }
-    let identity = &manifest[manifest.find("<Identity")?..];
-    let dn = between(identity, "Publisher=\"", "\"")?;
-    let cn = dn
-        .strip_prefix("CN=")
-        .or_else(|| dn.split(", CN=").nth(1))?;
-    let cn = match cn.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next()?,
-        None => cn.split(',').next()?,
-    };
-    Some(cn.trim().to_string()).filter(|c| !c.is_empty())
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    }))
 }
 
 fn check_embedded(path: &[u16], h: HANDLE) -> Outcome {
@@ -232,8 +156,8 @@ fn check_embedded(path: &[u16], h: HANDLE) -> Outcome {
     run_policy(WTD_CHOICE_FILE, WINTRUST_DATA_0 { pFile: &mut file })
 }
 
-/// `None` when no catalog of this hash algorithm lists the file.
-fn check_catalog(path: &[u16], h: HANDLE, alg: &str) -> Option<Outcome> {
+/// Only an explicit no-match is negative evidence.
+fn check_catalog(path: &[u16], h: HANDLE, alg: &str) -> Result<Option<Outcome>, &'static str> {
     let alg = wide(alg);
     let mut admin: isize = 0;
     let ok = unsafe {
@@ -246,7 +170,7 @@ fn check_catalog(path: &[u16], h: HANDLE, alg: &str) -> Option<Outcome> {
         )
     };
     if ok == 0 {
-        return None;
+        return Err("context");
     }
     struct Admin(isize);
     impl Drop for Admin {
@@ -261,14 +185,22 @@ fn check_catalog(path: &[u16], h: HANDLE, alg: &str) -> Option<Outcome> {
     if unsafe { CryptCATAdminCalcHashFromFileHandle2(admin.0, h, &mut len, hash.as_mut_ptr(), 0) }
         == 0
     {
-        return None;
+        return Err("hash");
     }
-    let hash = &mut hash[..len as usize];
+    let hash = hash
+        .get_mut(..len as usize)
+        .filter(|b| !b.is_empty())
+        .ok_or("hash")?;
     let cat = unsafe {
+        // A stale ERROR_NOT_FOUND is not proof of a negative catalog search.
+        windows_sys::Win32::Foundation::SetLastError(0);
         CryptCATAdminEnumCatalogFromHash(admin.0, hash.as_ptr(), len, 0, std::ptr::null_mut())
     };
     if cat == 0 {
-        return None;
+        return match crate::win::last_error() {
+            ERROR_NOT_FOUND => Ok(None),
+            _ => Err("enumeration"),
+        };
     }
     let mut info = CATALOG_INFO {
         cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
@@ -303,7 +235,7 @@ fn check_catalog(path: &[u16], h: HANDLE, alg: &str) -> Option<Outcome> {
         )
     });
     unsafe { CryptCATAdminReleaseCatalogContext(admin.0, cat, 0) };
-    outcome
+    outcome.map(Some).ok_or("info")
 }
 
 /// Runs the Authenticode policy on one subject and reads the signer before releasing the
@@ -385,19 +317,10 @@ mod bench {
         let mut counts = std::collections::BTreeMap::new();
         for p in &paths {
             let sig = super::verify(p);
-            if sig.as_ref().is_some_and(|s| s.is_untrusted()) {
-                println!("  {:?}: {}", sig.as_ref().unwrap(), p);
+            if sig.is_untrusted() {
+                println!("  {sig:?}: {p}");
             }
-            let kind = match sig {
-                Some(super::Signature::Signed { via, .. }) => match via {
-                    super::Via::File => "signed (embedded)",
-                    super::Via::Catalog => "signed (catalog)",
-                    super::Via::Package => "signed (package)",
-                },
-                Some(super::Signature::Unsigned) => "unsigned",
-                Some(super::Signature::Invalid { .. }) => "invalid",
-                None => "unreadable",
-            };
+            let kind = sig.status();
             *counts.entry(kind).or_insert(0) += 1;
         }
         let total = t.elapsed();
@@ -423,9 +346,11 @@ mod tests {
     #[test]
     fn catalog_signed_windows_binary() {
         // Inbox binaries are signed through the system catalogs.
-        let sig = verify(&system32("cmd.exe")).expect("readable");
-        match &sig {
-            Signature::Signed { signer, .. } => assert!(signer.contains("Microsoft"), "{signer}"),
+        let sig = verify(&system32("cmd.exe"));
+        match &sig.0 {
+            Ok(Signature::Signed { signer, .. }) => {
+                assert!(signer.contains("Microsoft"), "{signer}")
+            }
             other => panic!("cmd.exe: {other:?}"),
         }
         assert!(!sig.is_untrusted());
@@ -436,10 +361,13 @@ mod tests {
     fn unsigned_and_missing_files() {
         // The test binary cargo just linked carries no signature and is in no catalog.
         let me = std::env::current_exe().unwrap();
-        let sig = verify(&me.to_string_lossy()).expect("readable");
-        assert_eq!(sig, Signature::Unsigned);
+        let sig = verify(&me.to_string_lossy());
+        assert_eq!(sig.0, Ok(Signature::Unsigned));
         assert!(sig.is_untrusted() && sig.signer().is_none());
-        assert_eq!(verify(r"C:\definitely\not\here.exe"), None);
+        assert_eq!(
+            verify(r"C:\definitely\not\here.exe").0,
+            Ok(Signature::Unavailable)
+        );
     }
 
     /// An embedded-signed binary verifies; the same file with one byte changed does not.
@@ -450,8 +378,8 @@ mod tests {
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Windows Defender\MpCmdRun.exe",
         ];
-        let Some((path, signer)) = candidates.iter().find_map(|p| match verify(p) {
-            Some(Signature::Signed {
+        let Some((path, signer)) = candidates.iter().find_map(|p| match verify(p).0 {
+            Ok(Signature::Signed {
                 signer,
                 via: Via::File,
             }) => Some((*p, signer)),
@@ -472,60 +400,58 @@ mod tests {
         let sig = verify(&copy.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
-            sig,
-            Some(Signature::Invalid {
+            sig.0,
+            Err(Invalid {
                 reason: "the file was modified after it was signed",
                 signer: Some(signer),
             })
         );
     }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
 
     #[test]
-    fn package_publisher_from_manifest() {
-        // A Store app: the certificate subject is a GUID, the display name is the company.
-        let store = r#"<Package><Identity Name="9426MICRO-STARINTERNATION.MSIGameBar"
-            Publisher="CN=A225F3B5-240D-4EE9-BCF4-697A07F5E93E" Version="3.0.36.0" />
-            <Properties><PublisherDisplayName>MICRO-STAR INTERNATIONAL CO., LTD</PublisherDisplayName>
-            </Properties></Package>"#;
-        assert_eq!(
-            package_publisher(store).as_deref(),
-            Some("MICRO-STAR INTERNATIONAL CO., LTD")
-        );
-        // A localized display name falls back to the subject's CN, quoted or not.
-        let localized = r#"<Identity Name="X" Publisher="CN=&quot;Contoso, Ltd.&quot;, O=Contoso"/>
-            <PublisherDisplayName>ms-resource:PublisherName</PublisherDisplayName>"#;
-        assert_eq!(
-            package_publisher(localized).as_deref(),
-            Some("Contoso, Ltd.")
-        );
-        let plain = r#"<Identity Name="Microsoft.WidgetsPlatformRuntime"
-            Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, C=US" />"#;
-        assert_eq!(
-            package_publisher(plain).as_deref(),
-            Some("Microsoft Corporation")
-        );
-        assert_eq!(package_publisher("<Package/>"), None);
-        // Not inside a package: no opinion.
-        assert_eq!(check_package(r"C:\Program Files\App\app.exe"), None);
+    fn catalog_operational_errors_are_not_negative_evidence() {
+        for failure in ["context", "hash", "enumeration", "info"] {
+            for failed_alg in ["SHA256", "SHA1"] {
+                let sig = verify_catalogs(|alg| {
+                    if alg == failed_alg {
+                        Err(failure)
+                    } else {
+                        Ok(None)
+                    }
+                });
+                assert_eq!(sig.status(), "unavailable");
+                assert!(!sig.is_untrusted());
+                assert_eq!(sig.signer(), None);
+            }
+        }
+        assert_eq!(verify_catalogs(|_| Ok(None)).status(), "unsigned");
+        let verified = verify_catalogs(|alg| {
+            if alg == "SHA256" {
+                Err("context")
+            } else {
+                Ok(Some(Outcome {
+                    result: 0,
+                    signer: None,
+                }))
+            }
+        });
+        assert_eq!(verified.status(), "signed");
     }
 
-    /// Images of running packaged apps (Widgets, Store apps) carry no signature of their own
-    /// but are signed through their package.
     #[test]
-    fn packaged_app_images_are_signed_by_their_package() {
-        use crate::process::query;
-        let packaged = query::snapshot()
-            .unwrap()
-            .iter()
-            .filter_map(|e| query::image_path(e.pid, query::open_limited(e.pid).as_ref()))
-            .find(|p| p.to_ascii_lowercase().contains(r"\windowsapps\"));
-        let Some(path) = packaged else {
-            eprintln!("no packaged app running; skipped");
-            return;
-        };
-        match verify(&path) {
-            Some(Signature::Signed { .. }) => {}
-            other => panic!("{path}: {other:?}"),
-        }
+    fn windowsapps_component_is_not_a_file_signature() {
+        let temp =
+            std::env::temp_dir().join(format!("netattrib-not-package-{}", std::process::id()));
+        let path = temp.join(r"WindowsApps\Example_1.0.0.0_x64__publisher\unsigned.exe");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let sig = verify(path.to_str().unwrap());
+        std::fs::remove_dir_all(temp).unwrap();
+        assert_eq!(sig.status(), "unsigned");
     }
 }

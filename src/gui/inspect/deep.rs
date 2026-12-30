@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Time::{
 
 use crate::model::Attribution;
 use crate::process::details::{Cpu, Failure, Launch, Request, Resources, Sample, Value};
-use crate::process::signature::{Signature, Via};
+use crate::process::signature::{Signature, Verification, Via};
 use crate::process::Process;
 use crate::util::{filetime_to_u64, human_bytes, now, FileTime, TICKS_PER_MS, TICKS_PER_SEC};
 
@@ -296,25 +296,27 @@ impl Inspector {
             t("Image signature", "Подпись файла"),
             None,
             |ui| match p.signature() {
-                Some(Signature::Signed { via, .. }) => ui.label(match via {
+                Some(Verification(Ok(Signature::Signed { via, .. }))) => ui.label(match via {
                     Via::File => t("Valid", "Действительна"),
                     Via::Catalog => t("Valid (catalog)", "Действительна (каталог)"),
-                    Via::Package => t("Valid (app package)", "Действительна (пакет приложения)"),
                 }),
-                Some(sig @ (Signature::Unsigned | Signature::Invalid { .. })) => ui.colored_label(
+                Some(sig @ Verification(Ok(Signature::Unsigned) | Err(_))) => ui.colored_label(
                     super::super::signature_color(ui.visuals(), sig),
-                    match sig {
-                        Signature::Unsigned => t("Not signed", "Нет подписи"),
+                    match sig.0 {
+                        Ok(Signature::Unsigned) => t("Not signed", "Нет подписи"),
                         _ => t("Invalid", "Недействительна"),
                     },
                 ),
+                Some(Verification(Ok(Signature::Unavailable))) => {
+                    ui.weak(lang.detail_failure(Failure::Unavailable))
+                }
                 None if p.signature.get().is_none() && live => ui.weak(lang.detail_loading()),
                 None => ui.weak(lang.detail_failure(Failure::Unavailable)),
             },
         );
         if let Some(signer) = p
             .signature()
-            .and_then(Signature::signer)
+            .and_then(Verification::signer)
             .filter(|s| !s.is_empty())
         {
             field(ui, t("Publisher", "Издатель"), signer, None);

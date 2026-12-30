@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use super::hash::Sha256Provider;
 use super::query::{self, UserInfo};
-use super::signature::{self, Signature};
+use super::signature::{self, Verification};
 use super::Process;
 
 const SYSTEM_SID: &str = "S-1-5-18";
@@ -54,11 +54,11 @@ type FileCache<T> = HashMap<String, (u64, SystemTime, T)>;
 fn run_files(rx: Receiver<Arc<Process>>, hash: bool, verify: bool) {
     let provider = if hash { Sha256Provider::open() } else { None };
     let mut hashes: FileCache<Option<String>> = HashMap::new();
-    let mut signatures: FileCache<Option<Signature>> = HashMap::new();
+    let mut signatures: FileCache<Option<Verification>> = HashMap::new();
     while let Ok(p) = rx.recv() {
         // Signatures first: the GUI flags unsigned processes as soon as they are known.
         if verify {
-            let sig = cached(&p, &mut signatures, signature::verify);
+            let sig = cached(&p, &mut signatures, |path| Some(signature::verify(path)));
             let _ = p.signature.set(sig);
         }
         if let Some(prov) = &provider {

@@ -3,14 +3,18 @@
 //! Domain names, owners, hashes and service names are resolved here, at format time, so
 //! enrichment that completed after the event was captured still makes it into the output.
 
+mod paths;
+pub use paths::Reservations;
 pub mod table;
 pub mod top;
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -400,6 +404,101 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
 // Writer thread
 // ---------------------------------------------------------------------------------------
 
+/// One writer per destination. Keep the report outside the worker too, so a
+/// failed join cannot erase a previous I/O error or claim buffered records.
+#[derive(Default)]
+pub struct Destination {
+    name: String,
+    pub path: Option<PathBuf>,
+    first_error: OnceLock<(&'static str, io::Error)>,
+    accepted: AtomicU64,
+    flushed: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Destination {
+    pub fn new(label: &str, path: Option<&Path>) -> Arc<Self> {
+        Arc::new(Self {
+            name: match path {
+                Some(p) => format!("{label} {}", p.display()),
+                None if label != "stdout" => format!("{label} stdout"),
+                None => label.into(),
+            },
+            path: path.map(Path::to_owned),
+            ..Default::default()
+        })
+    }
+
+    pub fn closed(&self) -> bool {
+        self.first_error.get().is_some()
+    }
+
+    fn fail(&self, operation: &'static str, error: io::Error) {
+        if self.first_error.set((operation, error)).is_ok() {
+            // A healthy sibling may keep capture running indefinitely.
+            if let Err(message) = self.result() {
+                crate::note(format!("output disabled: {message}"));
+            }
+        }
+    }
+
+    pub fn open_failed(&self, error: io::Error, rows: usize) {
+        self.skipped.fetch_add(rows as u64, Ordering::Relaxed);
+        self.fail("open", error);
+    }
+
+    // Acceptance is dispatch to this sink, not successful delivery. The first
+    // failed batch never advances the flushed watermark, even on a later flush.
+    pub fn write(&self, records: u64, write: impl FnOnce() -> io::Result<()>) {
+        if self.closed() {
+            self.skipped.fetch_add(records, Ordering::Relaxed);
+            return;
+        }
+        self.accepted.fetch_add(records, Ordering::Relaxed);
+        if let Err(e) = write() {
+            self.fail("write", e);
+        }
+    }
+
+    pub fn flush(&self, flush: impl FnOnce() -> io::Result<()>) {
+        if self.closed() {
+            return;
+        }
+        match flush() {
+            Ok(()) => self
+                .flushed
+                .store(self.accepted.load(Ordering::Relaxed), Ordering::Relaxed),
+            Err(e) => self.fail("flush", e),
+        }
+    }
+
+    pub fn result(&self) -> Result<(), String> {
+        match self.first_error.get() {
+            None => Ok(()),
+            Some((_, e)) if self.path.is_none() && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Some((operation, e)) => Err(format!("{}: {operation} failed: {e}", self.name)),
+        }
+    }
+
+    // The engine total includes upstream queue drops. Direct output (group,
+    // summary) has no queue, so use only its own skipped count.
+    fn counts(&self, offered: u64) -> (u64, u64, u64) {
+        let accepted = self.accepted.load(Ordering::Relaxed);
+        let dropped = offered
+            .saturating_sub(accepted)
+            .max(self.skipped.load(Ordering::Relaxed));
+        (accepted, dropped, self.flushed.load(Ordering::Relaxed))
+    }
+
+    pub fn report(&self, offered: u64) {
+        let (accepted, dropped, flushed) = self.counts(offered);
+        crate::note(format!(
+            "{}: {accepted} accepted, {dropped} dropped, {flushed} flushed",
+            self.name
+        ));
+    }
+}
+
 pub enum Sink {
     Table(table::StreamTable, Box<dyn Write + Send>),
     JsonLines(Box<dyn Write + Send>),
@@ -446,19 +545,41 @@ impl Sink {
 /// DOMAIN column is filled on the line that opens a connection rather than only on its close.
 pub struct WriterOpts {
     pub dns_wait: Duration,
+    pub group: Option<Arc<Destination>>,
+}
+
+pub struct Writer {
+    join: JoinHandle<()>,
+    destinations: Vec<Arc<Destination>>,
+}
+
+impl Writer {
+    pub fn join(self, offered: u64) -> Result<(), String> {
+        let failed = self.join.join().is_err();
+        let mut result = Ok(());
+        for dest in self.destinations {
+            dest.report(offered);
+            let status = match dest.result() {
+                Ok(()) if failed => Err(format!("{}: writer thread panicked", dest.name)),
+                other => other,
+            };
+            result = crate::combine(result, status);
+        }
+        result
+    }
 }
 
 pub fn spawn_writer(
     rx: Receiver<Record>,
-    mut sinks: Vec<Sink>,
+    mut sinks: Vec<(Arc<Destination>, Sink)>,
     enr: Arc<Enricher>,
     opts: WriterOpts,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+) -> Writer {
+    let destinations = sinks.iter().map(|(d, _)| d.clone()).collect();
+    let join = std::thread::Builder::new()
         .name("writer".into())
         .spawn(move || {
             let mut buf = String::with_capacity(1024);
-            let mut broken = vec![false; sinks.len()];
             // FIFO hold queue: head-of-line blocking keeps output ordered; latency is bounded
             // by `dns_wait` because every record's deadline is fixed on arrival.
             let mut held: VecDeque<(Instant, Record)> = VecDeque::new();
@@ -490,31 +611,30 @@ pub fn spawn_writer(
                         break;
                     }
                     let (_, r) = held.pop_front().unwrap();
-                    for (i, s) in sinks.iter_mut().enumerate() {
-                        if !broken[i] && s.write(&r, &enr, &mut buf).is_err() {
-                            broken[i] = true; // e.g. `| head` closed the pipe
-                        }
+                    for (dest, sink) in &mut sinks {
+                        dest.write(1, || sink.write(&r, &enr, &mut buf));
                     }
                     wrote = true;
                 }
                 // Batch: one flush per burst instead of per line.
                 if wrote {
-                    for (i, s) in sinks.iter_mut().enumerate() {
-                        if !broken[i] && s.flush().is_err() {
-                            broken[i] = true;
-                        }
+                    for (dest, sink) in &mut sinks {
+                        dest.flush(|| sink.flush());
                     }
                 }
-                if !broken.is_empty() && broken.iter().all(|&b| b) {
+                if sinks.iter().all(|(d, _)| d.closed())
+                    && opts.group.as_ref().is_none_or(|d| d.closed())
+                {
                     crate::console::request_stop();
-                    break;
+                    // Still drain until the engine and GUI feed release their senders.
                 }
             }
-            for s in sinks.iter_mut() {
-                let _ = s.flush();
+            for (dest, sink) in &mut sinks {
+                dest.flush(|| sink.flush());
             }
         })
-        .expect("spawn writer thread")
+        .expect("spawn writer thread");
+    Writer { join, destinations }
 }
 
 #[cfg(test)]
@@ -544,3 +664,6 @@ mod tests {
         assert_eq!(CSV_AGG_HEADER.split(',').count(), 17);
     }
 }
+
+#[cfg(test)]
+mod regression;

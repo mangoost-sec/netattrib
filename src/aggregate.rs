@@ -52,7 +52,8 @@ pub struct EngineConfig {
 pub struct Counters {
     pub etw_events: AtomicU64,
     pub net_events: AtomicU64,
-    pub emitted: AtomicU64,
+    /// Accepted by the shared output queue, not yet flushed by any sink.
+    pub accepted: AtomicU64,
     pub dropped: AtomicU64,
     pub unattributed: AtomicU64,
     pub deferred: AtomicU64,
@@ -187,7 +188,7 @@ impl Engine {
         let Some(tx) = &self.out else { return };
         for r in outbox {
             match tx.try_send(r) {
-                Ok(()) => self.counters.emitted.fetch_add(1, Ordering::Relaxed),
+                Ok(()) => self.counters.accepted.fetch_add(1, Ordering::Relaxed),
                 Err(_) => self.counters.dropped.fetch_add(1, Ordering::Relaxed),
             };
         }

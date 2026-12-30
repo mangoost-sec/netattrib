@@ -35,7 +35,7 @@ use crate::util::{FileTime, TICKS_PER_MS, TICKS_PER_SEC};
 use query as source;
 use query::SnapEntry;
 pub use query::UserInfo;
-use signature::Signature;
+use signature::Verification;
 #[cfg(test)]
 use tests::source;
 
@@ -66,7 +66,7 @@ pub struct Process {
     pub user: OnceLock<Option<UserInfo>>,
     pub sha256: OnceLock<Option<String>>,
     /// Authenticode status of the image (GUI only); `Some(None)` = the file could not be read.
-    pub signature: OnceLock<Option<Signature>>,
+    pub signature: OnceLock<Option<Verification>>,
 }
 
 impl Process {
@@ -95,7 +95,7 @@ impl Process {
         self.sha256.get().and_then(|h| h.as_deref())
     }
 
-    pub fn signature(&self) -> Option<&Signature> {
+    pub fn signature(&self) -> Option<&Verification> {
         self.signature.get().and_then(|s| s.as_ref())
     }
 }

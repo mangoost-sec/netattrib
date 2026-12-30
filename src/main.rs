@@ -38,7 +38,7 @@ use clap::{Parser, ValueEnum};
 use aggregate::{Engine, EngineConfig, SnapshotOpts, SortKey};
 use capture::etw::{self, EtwSession};
 use capture::iphlp::IpHelper;
-use output::{Enricher, Format, Sink};
+use output::{Destination, Enricher, Format, Reservations, Sink};
 use process::services::ServiceMap;
 use process::ProcessTable;
 use util::{TICKS_PER_MS, TICKS_PER_SEC};
@@ -315,7 +315,14 @@ impl Drop for Capture {
     }
 }
 
+fn reserve_outputs(cli: &Cli) -> Result<Reservations, String> {
+    Reservations::new([&cli.output, &cli.log, &cli.summary].into_iter().flatten())
+        .map_err(|e| format!("output destinations: {e}"))
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    // Check names and existing file identities before any capture or sink opens.
+    let mut reserved = reserve_outputs(&cli)?;
     let format = if cli.json_lines {
         Format::JsonLines
     } else if cli.csv {
@@ -452,31 +459,47 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let (enrich_tx, enrich_rx) = channel();
     // The GUI flags unsigned processes, so it verifies every image's signature.
-    let enrich_join = process::enrich::spawn(enrich_rx, cli.hash, gui);
+    // The enrichment worker exits with the engine sender; never wait for a long hash.
+    let _enrich_join = process::enrich::spawn(enrich_rx, cli.hash, gui);
     let mut table = ProcessTable::new(filter, enrich_tx);
     table.load_snapshot(snap);
 
     // Sinks: the primary stream (unless the TUI or GUI owns the output) plus an optional
     // JSONL log.
-    let mut sinks: Vec<Sink> = Vec::new();
+    let group = cli.group.then(|| {
+        // The text group view uses stdout, not the structured export path.
+        let path = if format == Format::Table {
+            None
+        } else {
+            cli.output.as_deref()
+        };
+        Destination::new("--group", path)
+    });
+    let mut sinks = Vec::new();
     if !cli.group && !gui {
         let w: Box<dyn Write + Send> = match &cli.output {
             Some(p) => open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?,
             None => Box::new(BufWriter::with_capacity(64 * 1024, std::io::stdout())),
         };
-        sinks.push(match format {
+        let sink = match format {
             Format::Table => Sink::Table(output::table::StreamTable::new(stdout_console, color), w),
             Format::JsonLines => Sink::JsonLines(w),
             Format::Csv => Sink::Csv { w, header: false },
-        });
+        };
+        let label = if cli.output.is_some() { "-o" } else { "stdout" };
+        sinks.push((Destination::new(label, cli.output.as_deref()), sink));
     }
     if let Some(p) = &cli.log {
-        sinks.push(Sink::JsonLines(
-            open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?,
-        ));
+        let log = open_append(p).map_err(|e| format!("--log {}: {e}", p.display()))?;
+        sinks.push((Destination::new("--log", Some(p)), Sink::JsonLines(log)));
+        if gui {
+            // A new log now has an identity too; keep it even if later renamed.
+            reserved = reserve_outputs(&cli)?;
+        }
     }
     let (out_tx, out_rx) = sync_channel(65_536);
     let writer_opts = output::WriterOpts {
+        group: group.clone(),
         dns_wait: Duration::from_millis(if cli.no_rdns { 0 } else { cli.dns_wait_ms }),
     };
     let has_sinks = !sinks.is_empty();
@@ -536,6 +559,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Ok(())
     } else if let Some(feed) = &gui_feed {
         let info = gui::Info {
+            reserved,
             etw: etw_on,
             tcp_bytes: etw_on && !cli.no_bytes,
             hash_images: cli.hash,
@@ -546,29 +570,38 @@ fn run(cli: Cli) -> Result<(), String> {
             filter: filter_desc.clone(),
         };
         gui::run(engine.clone(), enricher.clone(), feed, info)
-    } else if tui {
-        run_tui(
-            &engine,
-            &enricher,
-            &filter_desc,
-            mode,
-            sort,
-            cli.interval,
-            color,
-            &timed_out,
-        );
-        Ok(())
-    } else if cli.group {
-        run_group_export(
-            &engine,
-            &enricher,
-            format,
-            cli.output.as_ref(),
-            sort,
-            cli.interval,
-            &timed_out,
-            &mut csv_header,
-        )
+    } else if let Some(dest) = &group {
+        if tui {
+            run_tui(
+                &engine,
+                &enricher,
+                &filter_desc,
+                mode,
+                sort,
+                cli.interval,
+                color,
+                &timed_out,
+                dest,
+            );
+        } else {
+            run_group_export(
+                &engine,
+                &enricher,
+                format,
+                dest,
+                sort,
+                cli.interval,
+                &timed_out,
+                &mut csv_header,
+            );
+        }
+        // A failed group sink (including a closed stdout pipe) must not stop a healthy log.
+        if dest.closed() && writer.is_some() {
+            while !console::stop_requested() && !timed_out() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        dest.result()
     } else {
         while !console::stop_requested() && !timed_out() {
             std::thread::sleep(Duration::from_millis(100));
@@ -577,7 +610,7 @@ fn run(cli: Cli) -> Result<(), String> {
     };
 
     // ---- orderly shutdown -------------------------------------------------------------
-    let result = combine(result, capture.shutdown());
+    let mut result = combine(result, capture.shutdown());
     let now = util::now();
     engine.tick(now);
 
@@ -592,66 +625,69 @@ fn run(cli: Cli) -> Result<(), String> {
     let final_snap = engine.snapshot(&summary_opts);
     engine.shutdown(now);
 
-    let summary_result = (|| {
-        if let Some(p) = &cli.summary {
-            let mut w = open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?;
-            let mut s = String::new();
-            for row in &final_snap.rows {
-                s.clear();
-                output::json_aggregate(&mut s, "summary", now, row, &enricher);
-                s.push('\n');
-                let _ = w.write_all(s.as_bytes());
-            }
-            let _ = w.flush();
-        }
-        if cli.group && result.is_ok() {
-            match format {
+    // Save late output failures. No early return before dropping the engine,
+    // draining the GUI feed, and joining the writer (in that order).
+    if let Some(path) = &cli.summary {
+        let dest = Destination::new("--summary", Some(path));
+        let summary = emit_aggregates(
+            &final_snap,
+            "summary",
+            now,
+            Format::JsonLines,
+            &dest,
+            &enricher,
+            &mut false,
+        );
+        dest.report(0);
+        result = combine(result, summary);
+    }
+    if let Some(dest) = group {
+        if !dest.closed() {
+            let final_group = match format {
                 Format::Table => {
-                    let w = console::size().map(|(w, _)| w).unwrap_or(160);
-                    print!("{}", output::top::render_summary(&final_snap, &enricher, w));
+                    let width = console::size().map(|(w, _)| w).unwrap_or(160);
+                    let text = output::top::render_summary(&final_snap, &enricher, width);
+                    write_stdout(&dest, text.as_bytes(), final_snap.rows.len() as u64);
+                    dest.result()
                 }
                 _ => emit_aggregates(
                     &final_snap,
                     "summary",
                     now,
                     format,
-                    cli.output.as_ref(),
+                    &dest,
                     &enricher,
                     &mut csv_header,
-                )?,
-            }
+                ),
+            };
+            result = combine(result, final_group);
         }
+        dest.report(0);
+    }
+    finish_output(engine, gui_feed, writer, result)
+}
 
-        Ok(())
-    })();
+fn finish_output(
+    engine: Arc<Engine>,
+    gui_feed: Option<gui::Feed>,
+    writer: Option<output::Writer>,
+    mut result: Result<(), String>,
+) -> Result<(), String> {
     let c = &engine.counters;
-    let (events, lost, dropped, emitted, unattributed) = (
-        c.etw_events.load(Ordering::Relaxed),
-        c.etw_lost.load(Ordering::Relaxed),
-        c.dropped.load(Ordering::Relaxed),
-        c.emitted.load(Ordering::Relaxed),
-        c.unattributed.load(Ordering::Relaxed),
-    );
+    let events = c.etw_events.load(Ordering::Relaxed);
+    let lost = c.etw_lost.load(Ordering::Relaxed);
+    let dropped = c.dropped.load(Ordering::Relaxed);
+    let accepted = c.accepted.load(Ordering::Relaxed);
+    let unattributed = c.unattributed.load(Ordering::Relaxed);
     drop(engine);
-    // The feed drains the final `shutdown` closes into `--log`, then ends with the channel.
-    if let Some(f) = gui_feed {
-        f.join();
+    if let Some(feed) = gui_feed {
+        result = combine(result, feed.join());
     }
-    if let Some(w) = writer {
-        let _ = w.join();
+    if let Some(writer) = writer {
+        result = combine(result, writer.join(accepted.saturating_add(dropped)));
     }
-    // The enrichment worker exits once the engine (and its sender) is gone; never block
-    // shutdown on an in-progress hash of a large binary.
-    drop(enrich_join);
-    combine(result, summary_result)?;
-    note(format!(
-        "done: {} ETW events, {} lost in kernel, {} records written, {} dropped (slow sink), {} unattributed",
-        events,
-        lost,
-        emitted,
-        dropped,
-        unattributed,
-    ));
+    result?;
+    note(format!("done: {events} ETW events, {lost} lost in kernel, {accepted} accepted into output queue, {dropped} dropped, {unattributed} unattributed"));
     Ok(())
 }
 
@@ -758,6 +794,12 @@ fn poll_loop(
     Ok(())
 }
 
+fn write_stdout(dest: &Destination, bytes: &[u8], records: u64) {
+    let mut stdout = std::io::stdout().lock();
+    dest.write(records, || stdout.write_all(bytes));
+    dest.flush(|| stdout.flush());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tui(
     engine: &Engine,
@@ -768,16 +810,15 @@ fn run_tui(
     interval_ms: u64,
     color: bool,
     timed_out: &dyn Fn() -> bool,
+    dest: &Destination,
 ) {
-    let mut stdout = std::io::stdout();
     console::TUI_ACTIVE.store(true, Ordering::SeqCst);
-    let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    let _ = stdout.flush();
+    write_stdout(dest, b"\x1b[?1049h\x1b[?25l\x1b[2J", 0);
     let mut last_events = engine.counters.etw_events.load(Ordering::Relaxed);
     let mut last_t = Instant::now();
     let mut rate = 0u64;
     let frame_period = Duration::from_millis(interval_ms);
-    while !console::stop_requested() && !timed_out() {
+    while !dest.closed() && !console::stop_requested() && !timed_out() {
         let (w, h) = console::size().unwrap_or((120, 40));
         let ev = engine.counters.etw_events.load(Ordering::Relaxed);
         let dt = last_t.elapsed().as_secs_f64();
@@ -798,8 +839,10 @@ fn run_tui(
             sort,
         };
         let frame = output::top::render_frame(&snap, &status, enricher, w, h, color);
-        let _ = stdout.write_all(frame.as_bytes());
-        let _ = stdout.flush();
+        write_stdout(dest, frame.as_bytes(), 1);
+        if dest.closed() {
+            break;
+        }
         let t = Instant::now();
         while t.elapsed() < frame_period && !console::stop_requested() && !timed_out() {
             std::thread::sleep(Duration::from_millis(50));
@@ -809,8 +852,7 @@ fn run_tui(
             }
         }
     }
-    let _ = write!(stdout, "{}", console::LEAVE_TUI);
-    let _ = stdout.flush();
+    write_stdout(dest, console::LEAVE_TUI.as_bytes(), 0);
     console::TUI_ACTIVE.store(false, Ordering::SeqCst);
 }
 
@@ -819,14 +861,34 @@ fn emit_aggregates(
     kind: &str,
     ts: util::FileTime,
     format: Format,
-    output: Option<&PathBuf>,
+    dest: &Destination,
     enricher: &Enricher,
     csv_header: &mut bool,
 ) -> Result<(), String> {
-    let mut w: Box<dyn Write> = match output {
-        Some(p) => open_append(p).map_err(|e| format!("{}: {}", p.display(), e))?,
+    let mut w: Box<dyn Write> = match &dest.path {
+        Some(p) => match open_append(p) {
+            Ok(w) => w,
+            Err(e) => {
+                dest.open_failed(e, snap.rows.len());
+                return dest.result();
+            }
+        },
         None => Box::new(std::io::stdout().lock()),
     };
+    write_aggregates(snap, kind, ts, format, dest, &mut w, enricher, csv_header)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_aggregates(
+    snap: &aggregate::TopSnapshot,
+    kind: &str,
+    ts: util::FileTime,
+    format: Format,
+    dest: &Destination,
+    w: &mut dyn Write,
+    enricher: &Enricher,
+    csv_header: &mut bool,
+) -> Result<(), String> {
     let mut s = String::new();
     for row in &snap.rows {
         s.clear();
@@ -842,13 +904,10 @@ fn emit_aggregates(
             _ => output::json_aggregate(&mut s, kind, ts, row, enricher),
         }
         s.push('\n');
-        if w.write_all(s.as_bytes()).is_err() {
-            console::request_stop();
-            break;
-        }
+        dest.write(1, || w.write_all(s.as_bytes()));
     }
-    let _ = w.flush();
-    Ok(())
+    dest.flush(|| w.flush());
+    dest.result()
 }
 
 /// Mode B without a TUI: periodic incremental aggregate records (only executables with
@@ -858,15 +917,15 @@ fn run_group_export(
     engine: &Engine,
     enricher: &Enricher,
     format: Format,
-    output: Option<&PathBuf>,
+    dest: &Destination,
     sort: SortKey,
     interval_ms: u64,
     timed_out: &dyn Fn() -> bool,
     csv_header: &mut bool,
-) -> Result<(), String> {
+) {
     let mut since = 0u64;
     let period = Duration::from_millis(interval_ms);
-    while !console::stop_requested() && !timed_out() {
+    while !dest.closed() && !console::stop_requested() && !timed_out() {
         let t = Instant::now();
         while t.elapsed() < period && !console::stop_requested() && !timed_out() {
             std::thread::sleep(Duration::from_millis(50));
@@ -884,15 +943,9 @@ fn run_group_export(
             changed_since: since,
         });
         since = now;
-        emit_aggregates(
-            &snap,
-            "aggregate",
-            now,
-            format,
-            output,
-            enricher,
-            csv_header,
-        )?;
+        // The destination retains the first error for the controller.
+        if emit_aggregates(&snap, "aggregate", now, format, dest, enricher, csv_header).is_err() {
+            break;
+        }
     }
-    Ok(())
 }
