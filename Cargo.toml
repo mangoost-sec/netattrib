@@ -1,6 +1,6 @@
 [package]
 name = "netattrib"
-version = "2.0.0-rc.1"
+version = "2.0.0"
 edition = "2021"
 # eframe/egui 0.37 (the GUI) require Rust 1.95.
 rust-version = "1.95"

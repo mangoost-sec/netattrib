@@ -1,41 +1,91 @@
-# netattrib v2.0.0-rc.1
+# netattrib v2.0.0
 
-**Pre-release for live Windows runtime testing** — live ETW capture, the elevated
-`scripts/etw-selftest.ps1` test, interactive GUI checks and UAC relaunch checks have
-not yet been run on this build.
+This release changes how netattrib reports missing measurements, DNS evidence and
+process ownership. **If you export data, update your parser and start new CSV files
+before upgrading from v1.1.0.**
 
 ## Highlights
 
-PR 1A–PR 5 fixed 76 audit findings and hardened four additional preconditions for
-unsafe code. All 232 unit and regression tests passed on Windows x64.
+- ETW callbacks validate event layouts before decoding them. Session cleanup checks
+  ownership, and flow tracking handles delayed events and reused PIDs and endpoints.
+- Native queries check buffer bounds and preserve Windows wide paths. DNS caches,
+  pending events and flow history have tighter limits.
+- GUI exports save a snapshot of the visible rows in their current order without
+  blocking the window. Clearing history keeps stale results out of the view.
 
-- ETW callbacks and session cleanup now handle failures more safely. Process and
-  flow tracking better distinguish reused PIDs and endpoints.
-- Native queries validate buffer bounds and preserve Windows wide paths. DNS caches
-  and flow history have tighter limits, and loss reports distinguish events from buffers.
-- Exports check file boundaries and CSV headers. GUI fixes improve responsiveness
-  during exports and keep stale results out of cleared views.
+`v2.0.0-rc.1` underwent maintainer Windows smoke validation prior to promoting `v2.0.0`.
 
-## Breaking changes and migration
+## Breaking changes and migration from v1.1.0
 
-- `bytes_sent` and `bytes_recv` are now `Option<u64>` on records and aggregates.
-  Missing measurements are JSON `null` or blank CSV cells, not zero. Check
-  `bytes_coverage` (`full`, `udp_only` or `unavailable`) before comparing totals.
-- DNS completions carry resolver answers, not port-53 endpoints. Endpoint fields
-  are empty on these records.
-- CSV exports protect against spreadsheet formulas by default. Start a new CSV
-  for the changed header. Use `--csv --raw-csv` only for trusted machine consumers.
-- `Signature::Unavailable` means verification evidence could not be collected.
-  A `\WindowsApps\` path alone no longer qualifies an image as `Signed`.
-- Process attribution uses the strict `[created, exit)` interval. Events at or
-  after exit no longer match that process instance.
-- Check `pids_truncated` and `dns_truncated` for collection limits. `dns_omitted`
-  counts retained DNS names left out of the displayed aggregate.
+### Update parsers and dashboards
+
+- **Bytes can be unknown.** `bytes_sent` and `bytes_recv` are `Option<u64>` on
+  records and aggregates. Expect JSON `null`, blank CSV cells or `—` on screen.
+  Keep measured zero as `0`. Check `bytes_coverage` before comparing totals:
+  `full` enables TCP and UDP, `udp_only` counts only UDP under `--no-bytes`
+  (`U:` on partial totals), and `unavailable` means no measurement. Polling does
+  not supply bytes. Coverage does not guarantee loss-free capture.
+- **DNS completions are not port-53 connections.** Read `dns_status` and `answers`
+  instead of inferring a peer. IP version, endpoint addresses, ports and direction
+  are null or blank where present. Event CSV joins answers with semicolons;
+  JSON Lines preserves the array.
+- **Domain evidence has a source.** `dns-client` matches a process instance;
+  `dns-ip-hint` can come from another process and `ptr` is reverse DNS. A flow
+  retains passive evidence from observation time. Read `domain_source` on JSON
+  aggregate remotes too. Named `top_remotes` in aggregate CSV now use
+  `source:domain|ip(count)`. Use `--no-rdns` to prevent reverse lookups even when
+  passive evidence exists.
+- **Aggregates can be incomplete.** `pids_truncated` and `dns_truncated` signal
+  collection limits. A PID count marked `+` is a lower bound. `dns_omitted` counts
+  retained names left out of this view, not names lost at collection. Incremental
+  exports track changes, so do not discard updates with unchanged `last_seen`.
+  Final summaries count `active` after pending events are replayed but before
+  synthetic `shutdown` closes appear in the event log.
+
+### Rotate files and check automation
+
+- **CSV headers changed.** Match columns by name: event CSV has 29 columns,
+  aggregate CSV 21 and GUI CSV 21. Appending requires a matching header and
+  complete rows. End existing JSONL files with a complete object and newline.
+  Keep `-o`, `--log`, `--summary` and GUI exports on distinct files, including
+  aliases. `--log` and `--summary` always write JSON Lines.
+- **Spreadsheet protection is on by default.** CLI and GUI CSV and Copy Row prefix
+  formula-like text with an apostrophe. Clipboard tabs and line breaks are escaped.
+  Prefer `--json-lines` for structured data. Only use `--csv --raw-csv` with trusted
+  machine consumers; it does not restore the old schema.
+- **Check exit status and diagnostics.** Required capture and output failures,
+  including write and flush errors, are reported even if other outputs succeed.
+  Queue acceptance is not a write count. Monitor lost ETW events and lost real-time
+  buffers separately; unavailable or stale counters do not mean zero. An existing
+  session with uncertain ownership is left alone.
+- **Review console scripts.** Out-of-range `--duration` and `--udp-idle` values are
+  rejected. `--no-color` disables styling, not cursor movement. Without VT support
+  or with `--group -o FILE`, grouped text output is a final plain summary.
+
+### Review attribution, filters and trust rules
+
+- **New process bindings use `[created, exit)`.** An event at or after exit cannot
+  establish ownership. Only an already bound flow can accept corroborated trailing
+  events. `snapshot` means present at the first successful sample, not proof the
+  flow predates startup. Ambiguous loopback peers remain unknown.
+- **Recheck filters.** Tree inheritance requires the parent to be alive at the
+  child's start. `--filter-pid` pins a running instance; an absent startup PID
+  triggers a warning and matches by PID alone. Executable globs also try an `.exe`
+  suffix, and `?` matches one original Unicode scalar. Displayed paths can replace
+  unpaired surrogates, so do not use display text as file identity. In the GUI,
+  processes without SID evidence appear only in **All**, not **User** or **System**.
+- **Allow `unavailable` in GUI signature exports.** `Signature::Unavailable` means
+  evidence could not be collected, not `unsigned` or `invalid`. A WindowsApps path
+  or package origin alone no longer qualifies an image as `signed`. Offline checks
+  use embedded signatures and catalogs. Hashes and signatures describe the file
+  read at the current path, not necessarily the bytes originally loaded.
 
 ## Windows x64 download
 
-Verify `netattrib-v2.0.0-rc.1-windows-x64.zip` against the accompanying `.zip.sha256`
-file before extracting `netattrib.exe`, both READMEs and `LICENSE`.
+Download `netattrib-v2.0.0-windows-x64.zip` and its `.zip.sha256` file. Compare the
+ZIP's SHA-256 with the first value in the checksum file before extracting
+`netattrib.exe`, both READMEs and `LICENSE`. Run as administrator for full ETW
+capture; without elevation, netattrib can fall back to polling.
 
 ---
 
