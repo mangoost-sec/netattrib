@@ -1,3 +1,44 @@
+# netattrib v2.0.0-rc.1
+
+**Pre-release for live Windows runtime testing** — live ETW capture, the elevated
+`scripts/etw-selftest.ps1` test, interactive GUI checks and UAC relaunch checks have
+not yet been run on this build.
+
+## Highlights
+
+PR 1A–PR 5 fixed 76 audit findings and hardened four additional preconditions for
+unsafe code. All 232 unit and regression tests passed on Windows x64.
+
+- ETW callbacks and session cleanup now handle failures more safely. Process and
+  flow tracking better distinguish reused PIDs and endpoints.
+- Native queries validate buffer bounds and preserve Windows wide paths. DNS caches
+  and flow history have tighter limits, and loss reports distinguish events from buffers.
+- Exports check file boundaries and CSV headers. GUI fixes improve responsiveness
+  during exports and keep stale results out of cleared views.
+
+## Breaking changes and migration
+
+- `bytes_sent` and `bytes_recv` are now `Option<u64>` on records and aggregates.
+  Missing measurements are JSON `null` or blank CSV cells, not zero. Check
+  `bytes_coverage` (`full`, `udp_only` or `unavailable`) before comparing totals.
+- DNS completions carry resolver answers, not port-53 endpoints. Endpoint fields
+  are empty on these records.
+- CSV exports protect against spreadsheet formulas by default. Start a new CSV
+  for the changed header. Use `--csv --raw-csv` only for trusted machine consumers.
+- `Signature::Unavailable` means verification evidence could not be collected.
+  A `\WindowsApps\` path alone no longer qualifies an image as `Signed`.
+- Process attribution uses the strict `[created, exit)` interval. Events at or
+  after exit no longer match that process instance.
+- Check `pids_truncated` and `dns_truncated` for collection limits. `dns_omitted`
+  counts retained DNS names left out of the displayed aggregate.
+
+## Windows x64 download
+
+Verify `netattrib-v2.0.0-rc.1-windows-x64.zip` against the accompanying `.zip.sha256`
+file before extracting `netattrib.exe`, both READMEs and `LICENSE`.
+
+---
+
 # netattrib v1.1.0
 
 netattrib v1.1.0 adds tools for finding which Windows process owns a port or holds a file,
