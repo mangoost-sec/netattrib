@@ -226,7 +226,7 @@ impl ProcessTable {
         let direct = reportable
             && self
                 .filter
-                .matches(seed.pid, seed.create_time, &name_lc, &path_lc);
+                .matches(seed.pid, seed.create_time, &seed.name, &seed.path);
         let dependent = reportable
             && !direct
             && self.filter.tree
@@ -550,6 +550,16 @@ mod tests {
         drop(p);
         t.gc(200 * TICKS_PER_SEC);
         assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn pr5_question_mark_one_source_character() {
+        for (pattern, expected) in [("?.exe", true), ("??.exe", false)] {
+            let mut t = ProcessTable::new(
+                Filter::new(&[pattern.into()], &[], &[], false),
+                sync_channel(1).0,
+            );
+            assert_eq!(t.insert(seed(1, 2, "İ.exe")).included(), expected);
+        }
     }
     pub(super) mod source {
         use super::*;

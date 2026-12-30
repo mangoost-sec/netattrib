@@ -47,7 +47,7 @@ use crate::process::Process;
 use crate::util::{human_count, human_duration, iso8601, TICKS_PER_SEC};
 use autofilter::ColumnFilter;
 use locale::{tr, Language};
-use settings::Settings;
+pub use settings::Settings;
 use snapshot::{
     ident, Account, Conn, Control, Ident, Node, Shared, Snapshot, CLOSED_RETENTION, HISTORY_CAP,
     STATE_LOCAL_IN, STATE_PROXY,
@@ -61,6 +61,9 @@ pub use snapshot::Feed;
 pub struct Info {
     pub reserved: crate::output::Reservations,
     pub etw: bool,
+    pub dns_client: bool,
+    pub ptr: bool,
+    pub initial_settings: Option<Settings>,
     /// TCP byte counters are captured (ETW without `--no-bytes`).
     pub tcp_bytes: bool,
     pub hash_images: bool,
@@ -464,7 +467,9 @@ impl App {
         settings_file: Option<PathBuf>,
     ) -> Self {
         let snap = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let saved = Settings::load(storage);
+        let saved = info
+            .initial_settings
+            .unwrap_or_else(|| Settings::load(storage));
         control.set_keep_history(saved.keep_history);
         let (notice_tx, notice_rx) = channel();
         App {
@@ -535,18 +540,19 @@ impl App {
         self.message = Some((text.into(), error, Instant::now()));
     }
 
+    fn show_only(&mut self, id: Ident) {
+        self.selected = Some(id);
+        self.inspected_flow = None;
+        self.center_view = CenterView::Connections;
+        self.include_descendants = false;
+    }
     fn investigate(&mut self, action: Investigate, ctx: &egui::Context) {
         match action {
             Investigate::Details(id, flow) => {
                 self.selected = Some(id);
                 self.inspected_flow = flow;
             }
-            Investigate::Flows(id) => {
-                self.selected = Some(id);
-                self.inspected_flow = None;
-                self.center_view = CenterView::Connections;
-                self.include_descendants = false;
-            }
+            Investigate::Flows(id) => self.show_only(id),
             Investigate::FindHolders(path) => {
                 self.center_view = CenterView::Files;
                 self.file_lookup.submit(path, ctx);
@@ -679,13 +685,13 @@ impl App {
         }
     }
 
-    /// Saves the settings first: the elevated instance reads them as it starts.
+    /// eframe flush is asynchronous. Carry this selection in the new command line.
     fn restart_elevated(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(st) = frame.storage_mut() {
             self.settings().save(st);
             st.flush();
         }
-        match native::relaunch_elevated() {
+        match native::relaunch_elevated(&self.settings()) {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(1223) => self.notify(
                 self.language
@@ -717,6 +723,7 @@ impl App {
                 self.selected = None;
             }
             self.collapsed.retain(|id| index.contains_key(id));
+            self.revealed.retain(|id| index.contains_key(id));
         }
         while let Ok((text, error)) = self.notice_rx.try_recv() {
             self.notify(text, error);
@@ -1343,12 +1350,12 @@ impl App {
                 if active > 0 {
                     ui.label(RichText::new(active.to_string()).small().color(good))
                         .on_hover_text(lang.text("Active connections", "Активные соединения"));
-                } else if !open && self.subtree[i] > 0 {
-                    ui.weak(format!("+{}", self.subtree[i]))
-                        .on_hover_text(lang.text(
-                            "Connections in collapsed child processes",
-                            "Соединения свёрнутых дочерних процессов",
-                        ));
+                }
+                if let Some(badge) = child_badge(open, self.subtree[i], self.own_rows[i]) {
+                    ui.weak(format!("+{}", badge)).on_hover_text(lang.text(
+                        "Connections in collapsed child processes",
+                        "Соединения свёрнутых дочерних процессов",
+                    ));
                 }
             })
         });
@@ -1572,10 +1579,7 @@ impl App {
         match action {
             Some(RowAction::Investigate(action)) => self.investigate(action, ui.ctx()),
             Some(RowAction::Copy(text)) => ui.ctx().copy_text(text),
-            Some(RowAction::Select(id)) => {
-                self.selected = Some(id);
-                self.inspected_flow = None;
-            }
+            Some(RowAction::Select(id)) => self.show_only(id),
             Some(RowAction::OpenUrl(url)) => self.open_url(&url),
             Some(RowAction::CloseTcp { target, name }) => {
                 let native::TcpSample { local, remote, .. } = target.sample;
@@ -2511,11 +2515,10 @@ fn capture_status(
         )
     };
     let mut details = if info.etw {
-        tr!(lang,
-            "Event-driven ETW capture (Kernel-Network, Kernel-Process, DNS-Client):\n\
-             short-lived connections, byte counters and the domains each process resolved.\n\
-             IP Helper tables reconcile TCP states every {} ms.",
-            "События ETW (Kernel-Network, Kernel-Process, DNS-Client): короткие соединения, счётчики байтов и домены, разрешённые каждым процессом.\nТаблицы IP Helper уточняют состояния TCP каждые {} мс.",
+        tr!(
+            lang,
+            "ETW: Kernel-Network, Kernel-Process. IP Helper reconciliation every {} ms.",
+            "ETW: Kernel-Network, Kernel-Process. Сверка с IP Helper каждые {} мс.",
             info.poll_ms
         )
     } else {
@@ -2527,6 +2530,19 @@ fn capture_status(
             info.etw_reason.label(lang), info.poll_ms
         )
     };
+    let status = |enabled| {
+        if enabled {
+            t("on", "вкл.")
+        } else {
+            t("off", "выкл.")
+        }
+    };
+    details.push_str(&format!(
+        "\nDNS-Client: {}  PTR: {}  TCP bytes: {}",
+        status(info.dns_client),
+        status(info.ptr),
+        status(info.tcp_bytes)
+    ));
     details.push_str(&tr!(
         lang,
         "\nSeDebugPrivilege: {}\nCapture filter: {}",
@@ -2948,6 +2964,43 @@ mod tests {
         (snap, procs)
     }
 
+    fn test_app() -> App {
+        let shared = Shared::default();
+        let info = Info {
+            reserved: Default::default(),
+            etw: false,
+            dns_client: false,
+            ptr: false,
+            initial_settings: None,
+            tcp_bytes: false,
+            hash_images: false,
+            elevated: false,
+            debug_priv: false,
+            etw_reason: EtwUnavailable::Disabled,
+            poll_ms: 250,
+            filter: "all".into(),
+        };
+        App::new(
+            shared,
+            Arc::new(Control::new(false, Default::default())),
+            info,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn pr5_menu_instance_only() {
+        let mut app = test_app();
+        app.show_only((22, 3));
+        assert!(!app.include_descendants);
+        assert_eq!(app.selected, Some((22, 3)));
+        app.proc_query = "no match".into();
+        app.revealed.insert((777, 1));
+        *app.shared.write().unwrap() = Arc::new(Snapshot::default());
+        app.refresh();
+        assert!(app.revealed.is_empty());
+    }
     #[test]
     fn indented_process_row_keeps_pid_on_one_scrollable_line() {
         let (snap, procs) = fixture();
@@ -2957,26 +3010,10 @@ mod tests {
             .proc
             .signature
             .set(Some(Verification(Ok(Signature::Unsigned))));
-        let shared = Shared::default();
-        let info = Info {
-            reserved: Default::default(),
-            etw: false,
-            tcp_bytes: false,
-            hash_images: false,
-            elevated: false,
-            debug_priv: false,
-            etw_reason: EtwUnavailable::Disabled,
-            poll_ms: 250,
-            filter: "all".into(),
-        };
-        let mut app = App::new(
-            shared,
-            Arc::new(Control::new(false, Default::default())),
-            info,
-            None,
-            None,
-        );
+        let mut app = test_app();
         app.active = vec![1; snap.procs.len()];
+        app.subtree = vec![1; snap.procs.len()];
+        app.own_rows = vec![1; snap.procs.len()];
         app.external = vec![1; snap.procs.len()];
         let mut output = egui::Context::default().run_ui(
             egui::RawInput {
@@ -3008,6 +3045,9 @@ mod tests {
     #[test]
     fn elevated_capture_status_stays_on_one_line_in_both_languages() {
         let info = Info {
+            dns_client: true,
+            ptr: true,
+            initial_settings: None,
             reserved: Default::default(),
             etw: true,
             tcp_bytes: true,
@@ -3597,4 +3637,13 @@ fn pr4_dialog_and_export_worker() {
     let src = include_str!("native.rs");
     assert!(src.contains("Result<Option<PathBuf>, u32>"));
     assert!(include_str!("mod.rs").contains(concat!(".name(\"gui-", "export")));
+}
+
+fn child_badge(open: bool, subtree: u32, own: u32) -> Option<u32> {
+    (!open && subtree > own).then(|| subtree - own)
+}
+#[test]
+fn pr5_badge() {
+    assert_eq!(child_badge(false, 1, 1), None);
+    assert_eq!(child_badge(false, 7, 3), Some(4));
 }

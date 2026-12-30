@@ -72,7 +72,7 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn name(&self) -> &str {
-        self.process.map_or("", |p| &p.name)
+        self.process.map_or(autofilter::MISSING_OWNER, |p| &p.name)
     }
 
     fn target(&self) -> Option<(Ident, Option<RowRef>)> {
@@ -120,7 +120,7 @@ impl Ports {
             self.filters = Filters::default();
         }
         let endpoints = observed_endpoints(snap, lang);
-        let mut rows: Vec<_> = matching_rows(&endpoints, &self.filters, None).collect();
+        let mut rows: Vec<_> = matching_rows(&endpoints, &self.filters, None, lang).collect();
         if rows.is_empty() {
             ui.weak(t(
                 "No observed endpoints match.",
@@ -206,7 +206,13 @@ impl Ports {
                                 }
                                 Col::Process => {
                                     let text = data.process.map_or_else(
-                                        || RichText::new(t("Unavailable", "Недоступен")).weak(),
+                                        || {
+                                            RichText::new(autofilter::value_label(
+                                                data.name(),
+                                                lang,
+                                            ))
+                                            .weak()
+                                        },
                                         |p| {
                                             RichText::new(&p.name).color(accent_color(ui.visuals()))
                                         },
@@ -257,7 +263,13 @@ impl Ports {
                 };
                 let width = rows
                     .iter()
-                    .map(|row| table::text_width(ui, row.text(col), style.clone()))
+                    .map(|row| {
+                        table::text_width(
+                            ui,
+                            autofilter::value_label(&row.text(col), lang).to_owned(),
+                            style.clone(),
+                        )
+                    })
                     .fold(table::header_width(ui, title), f32::max);
                 self.columns.set_width(i, table::fit(width, min));
                 ui.ctx().request_repaint();
@@ -270,7 +282,7 @@ impl Ports {
                 if let Some(button) = button {
                     autofilter::show(&button, |ui, just_opened| {
                         let (_, title, ..) = COLUMNS[i];
-                        let values = column_values(&endpoints, &self.filters, i);
+                        let values = column_values(&endpoints, &self.filters, i, lang);
                         if autofilter::popup(
                             ui,
                             title,
@@ -356,6 +368,7 @@ fn matching_rows<'a, 'f>(
     rows: &'a [Row<'a>],
     filters: &'f Filters,
     skip: Option<usize>,
+    lang: Language,
 ) -> impl Iterator<Item = &'a Row<'a>> + use<'a, 'f> {
     let active: Vec<_> = filters
         .iter()
@@ -363,14 +376,23 @@ fn matching_rows<'a, 'f>(
         .filter(|(i, f)| Some(*i) != skip && f.is_active())
         .map(|(i, f)| (COLUMNS[i].0, f))
         .collect();
-    rows.iter()
-        .filter(move |r| active.iter().all(|(col, f)| f.admits(&r.text(*col))))
+    rows.iter().filter(move |r| {
+        active.iter().all(|(col, f)| {
+            let key = r.text(*col);
+            f.admits_label(&key, autofilter::value_label(&key, lang))
+        })
+    })
 }
 
-fn column_values(rows: &[Row<'_>], filters: &Filters, i: usize) -> Vec<(String, usize)> {
+fn column_values(
+    rows: &[Row<'_>],
+    filters: &Filters,
+    i: usize,
+    lang: Language,
+) -> Vec<(String, usize)> {
     let col = COLUMNS[i].0;
     autofilter::tally(
-        matching_rows(rows, filters, Some(i)).map(|r| r.text(col)),
+        matching_rows(rows, filters, Some(i), lang).map(|r| r.text(col)),
         col.numeric(),
     )
 }
@@ -597,23 +619,62 @@ mod tests {
         let mut filters = Filters::default();
         filters[protocol].text = "tcp".into();
         filters[port].text = "43".into();
-        assert_eq!(matching_rows(&rows, &filters, None).count(), 2);
         assert_eq!(
-            column_values(&rows, &filters, port),
+            matching_rows(&rows, &filters, None, Language::English).count(),
+            2
+        );
+        assert_eq!(
+            column_values(&rows, &filters, port, Language::English),
             [("80".into(), 1), ("443".into(), 2), ("".into(), 1)]
         );
         filters[port] = ColumnFilter::default();
         assert_eq!(
-            column_values(&rows, &filters, pid),
+            column_values(&rows, &filters, pid, Language::English),
             [("2".into(), 2), ("10".into(), 1), ("".into(), 1)]
         );
         filters[pid].pick.set("2", false);
         filters[port].pick = autofilter::Pick::Only(["".into()].into());
         assert_eq!(
-            matching_rows(&rows, &filters, None)
+            matching_rows(&rows, &filters, None, Language::English)
                 .map(|r| r.endpoint)
                 .collect::<Vec<_>>(),
             [rows[4].endpoint]
         );
     }
+}
+
+#[test]
+fn pr5_missing_label() {
+    let row = Row {
+        endpoint: "0.0.0.0:80".parse().unwrap(),
+        protocol: "TCP",
+        state: "Listen",
+        pid: 1,
+        process: None,
+        flow: None,
+    };
+    let key = row.text(Col::Process);
+    assert_ne!(key, "");
+    assert_eq!(
+        autofilter::value_label(&key, Language::Russian),
+        "Недоступен"
+    );
+    assert_eq!(
+        autofilter::value_label(&key, Language::English),
+        "Unavailable"
+    );
+    let rows = [row];
+    let mut filters = Filters::default();
+    let i = COLUMNS.len() - 1;
+    filters[i].text = "Недоступен".into();
+    assert_eq!(
+        matching_rows(&rows, &filters, None, Language::Russian).count(),
+        1
+    );
+    filters[i].text.clear();
+    filters[i].pick.set(&key, false);
+    assert_eq!(
+        matching_rows(&rows, &filters, None, Language::English).count(),
+        0
+    );
 }

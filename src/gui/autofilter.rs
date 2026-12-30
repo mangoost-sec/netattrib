@@ -71,8 +71,11 @@ impl ColumnFilter {
 
     /// `cell` is the text the table shows in this column.
     pub fn admits(&self, cell: &str) -> bool {
+        self.admits_label(cell, cell)
+    }
+    pub fn admits_label(&self, cell: &str, label: &str) -> bool {
         let q = self.text.trim();
-        (q.is_empty() || cell.to_lowercase().contains(&q.to_lowercase())) && self.pick.admits(cell)
+        (q.is_empty() || label.to_lowercase().contains(&q.to_lowercase())) && self.pick.admits(cell)
     }
 }
 
@@ -98,8 +101,12 @@ pub fn tally(cells: impl Iterator<Item = String>, numeric: bool) -> Vec<(String,
     values
 }
 
-fn value_label(v: &str, lang: Language) -> &str {
-    if v.is_empty() {
+// NUL cannot occur in a process image name. Keep the key stable across locales.
+pub(super) const MISSING_OWNER: &str = "\0owner";
+pub(super) fn value_label(v: &str, lang: Language) -> &str {
+    if v == MISSING_OWNER {
+        lang.text("Unavailable", "Недоступен")
+    } else if v.is_empty() {
         lang.text("(Blanks)", "(Пустые)")
     } else {
         v
@@ -203,7 +210,7 @@ pub fn popup(
         let q = filter.text.trim().to_lowercase();
         let listed: Vec<&(String, usize)> = values
             .iter()
-            .filter(|(v, _)| q.is_empty() || v.to_lowercase().contains(&q))
+            .filter(|(v, _)| q.is_empty() || value_label(v, lang).to_lowercase().contains(&q))
             .collect();
         ui.separator();
         let all = filter.pick == Pick::All;

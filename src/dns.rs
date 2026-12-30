@@ -84,6 +84,9 @@ pub struct Dns {
 }
 
 impl Dns {
+    pub fn ptr_enabled(&self) -> bool {
+        self.queue.is_some()
+    }
     pub fn new(rdns: bool, workers: usize) -> Arc<Self> {
         Self::with_startup(rdns, workers, winsock_init)
     }
@@ -119,6 +122,9 @@ impl Dns {
                     .spawn(move || ptr_worker(dns, rx, guard))
                 {
                     crate::note(format!("warning: PTR worker unavailable: {e}"));
+                    if i == 0 {
+                        return Self::new(false, 0);
+                    }
                     break;
                 }
             }

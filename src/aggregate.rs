@@ -127,6 +127,8 @@ pub struct ExeStats {
     pub path: String,
     pub sample: Arc<Process>,
     pub pids: BTreeSet<u32>,
+    pids_truncated: bool,
+    dns_truncated: bool,
     pub active: u32,
     pub total: u64,
     pub tcp: u64,
@@ -516,6 +518,8 @@ impl State {
             path: p.path.clone(),
             sample: p.clone(),
             pids: BTreeSet::new(),
+            pids_truncated: false,
+            dns_truncated: false,
             active: 0,
             total: 0,
             tcp: 0,
@@ -585,8 +589,6 @@ impl State {
             });
         }
         if cfg.dns_events {
-            let first = answer.addrs.first().copied();
-            let v4 = first.is_none_or(|a| a.is_ipv4());
             out.push(Record {
                 enqueued: std::time::Instant::now(),
                 passive: None,
@@ -596,13 +598,12 @@ impl State {
                 proc: p,
                 key: FlowKey {
                     proto: Proto::Udp,
-                    local: unspecified(v4),
-                    remote: first
-                        .map(|a| SocketAddr::new(a, 53))
-                        .unwrap_or_else(|| unspecified(v4)),
+                    // DNS completion carries no observed transport endpoints.
+                    local: unspecified(true),
+                    remote: unspecified(true),
                 },
                 state: ConnState::Unknown,
-                direction: Direction::Outbound,
+                direction: Direction::Unknown,
                 sequence: 0,
                 coverage: Default::default(),
                 bytes_sent: None,
@@ -890,9 +891,7 @@ impl State {
                 Proto::Tcp => e.tcp += 1,
                 Proto::Udp => e.udp += 1,
             }
-            if e.pids.len() < 256 {
-                e.pids.insert(proc.pid);
-            }
+            e.add_pid(proc.pid);
             e.observe(ts);
             let ip = key.remote.ip();
             if e.remotes.len() < MAX_REMOTES_PER_EXE || e.remotes.contains_key(&ip) {
@@ -1013,7 +1012,9 @@ impl State {
 
         for r in tcp {
             if r.state == ConnState::Listen {
-                if cfg.listening || cfg.inspect_binds {
+                if (cfg.listening || cfg.inspect_binds)
+                    && (cfg.include_loopback || !r.local.ip().is_loopback())
+                {
                     self.listener_seen(Proto::Tcp, r.local, r.pid, t1, cfg, out);
                 }
                 continue;
@@ -1312,6 +1313,13 @@ fn apply_op(f: &mut Flow, ev: &NetEvent) {
 }
 
 impl ExeStats {
+    fn add_pid(&mut self, pid: u32) {
+        if self.pids.len() < 256 {
+            self.pids.insert(pid);
+        } else if !self.pids.contains(&pid) {
+            self.pids_truncated = true;
+        }
+    }
     fn observe(&mut self, ts: FileTime) {
         self.first_seen = self.first_seen.min(ts);
         self.last_seen = self.last_seen.max(ts);
@@ -1320,6 +1328,8 @@ impl ExeStats {
         self.observe(ts);
         if self.dns_names.len() < MAX_DNS_NAMES_PER_EXE || self.dns_names.contains_key(query) {
             *self.dns_names.entry(query.to_owned()).or_default() += 1;
+        } else {
+            self.dns_truncated = true;
         }
     }
 }
@@ -1445,6 +1455,10 @@ pub struct TopRow {
     pub path: String,
     pub sample: Arc<Process>,
     pub pids: Vec<u32>,
+    pub pids_truncated: bool,
+    pub dns_truncated: bool,
+    /// Additional retained names excluded by this snapshot’s presentation cap.
+    pub dns_omitted: usize,
     pub active: u32,
     pub total: u64,
     pub tcp: u64,
@@ -1545,6 +1559,9 @@ impl State {
                     path: e.path.clone(),
                     sample: e.sample.clone(),
                     pids: e.pids.iter().copied().collect(),
+                    pids_truncated: e.pids_truncated,
+                    dns_truncated: e.dns_truncated,
+                    dns_omitted: e.dns_names.len() - names.len(),
                     active: e.active,
                     total: e.total,
                     tcp: e.tcp,
@@ -1604,6 +1621,88 @@ mod tests {
 
     mod pr2a;
     mod pr3;
+    #[test]
+    fn pr5_loopback_listen() {
+        let (mut e, rx) = engine(Filter::default());
+        e.cfg.listening = true;
+        let local = "127.0.0.1:42".parse().unwrap();
+        e.poll_ok(
+            &[TcpRow {
+                local,
+                remote: unspecified(true),
+                state: ConnState::Listen,
+                pid: 100,
+            }],
+            &[UdpRow { local, pid: 100 }],
+            2 * S,
+        );
+        assert!(drain(&rx).is_empty());
+    }
+    #[test]
+    fn pr5_dns_not_transport() {
+        let (e, rx) = engine(Filter::default());
+        e.on_dns(
+            100,
+            2 * S,
+            DnsAnswer {
+                query: "name".into(),
+                status: 0,
+                addrs: vec!["2001:db8::1".parse().unwrap()],
+            },
+        );
+        let enr = crate::output::Enricher {
+            dns: e.dns.clone(),
+            services: Arc::default(),
+        };
+        let mut s = String::new();
+        let r = rx.try_recv().unwrap();
+        crate::output::json_record(&mut s, &r, &enr);
+        for key in [
+            "local_ip",
+            "local_port",
+            "remote_ip",
+            "remote_port",
+            "ip_version",
+            "direction",
+        ] {
+            assert!(s.contains(&format!("\"{key}\":null")), "{key}: {s}");
+        }
+        assert!(s.contains(r#""answers":["2001:db8::1"]"#));
+        s.clear();
+        crate::output::csv_record(&mut s, &r, &enr, false);
+        let fields: Vec<_> = s.split(',').collect();
+        assert_eq!(fields.len(), crate::output::CSV_HEADER.split(',').count());
+        assert_eq!(fields.last(), Some(&"2001:db8::1"));
+        for i in [11, 12, 13, 14, 18] {
+            assert_eq!(fields[i], "");
+        }
+    }
+    #[test]
+    fn pr5_partial_evidence() {
+        let (e, _) = engine(Filter::default());
+        e.on_net(ev(100, NetOp::Connect, key("192.0.2.1:443", 30), 0, 3 * S));
+        {
+            let mut st = e.state.lock().unwrap();
+            let stats = &mut st.exes[0];
+            for i in 0..1025 {
+                stats.add_dns(&format!("a{i}"), 4 * S);
+                stats.add_pid(i);
+            }
+        }
+        let snap = e.snapshot(&opts());
+        let enr = crate::output::Enricher {
+            dns: e.dns.clone(),
+            services: Arc::default(),
+        };
+        let mut s = String::new();
+        crate::output::json_aggregate(&mut s, "summary", 5 * S, &snap.rows[0], &enr);
+        assert!(s.contains(r#""pids_truncated":true"#));
+        assert!(s.contains(r#""dns_truncated":true"#));
+        assert!(s.contains(&format!(
+            "\"dns_omitted\":{}",
+            MAX_DNS_NAMES_PER_EXE - opts().dns_per_row
+        )));
+    }
 
     impl Engine {
         fn poll_ok(&self, tcp: &[TcpRow], udp: &[UdpRow], t: u64) {

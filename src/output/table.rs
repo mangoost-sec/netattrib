@@ -281,8 +281,6 @@ impl StreamTable {
             } else {
                 "-".into()
             }
-        } else if r.kind == EventKind::Dns {
-            r.key.remote.ip().to_string()
         } else {
             fmt_endpoint(&r.key.remote)
         };
@@ -300,7 +298,14 @@ impl StreamTable {
             _ => pad(&state, STATE),
         });
         if l.dir {
-            plain.push(pad(r.direction.label(), DIR));
+            plain.push(pad(
+                if r.kind == EventKind::Dns {
+                    "-"
+                } else {
+                    r.direction.label()
+                },
+                DIR,
+            ));
         }
         if l.bytes {
             let b = match (r.bytes_sent, r.bytes_recv) {

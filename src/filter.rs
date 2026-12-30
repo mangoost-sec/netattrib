@@ -1,5 +1,5 @@
 //! Mode A target selection: executable name, full path pattern, or PID (bound to the
-//! process *instance*, so a recycled PID never matches).
+//! process instance if found at startup, otherwise a bare PID).
 
 use crate::process::query::SnapEntry;
 use crate::util::{FileTime, Glob};
@@ -12,9 +12,20 @@ struct PidSpec {
     create_time: Option<FileTime>,
 }
 
+#[derive(Debug, Clone)]
+struct ExePattern {
+    original: Glob,
+    with_suffix: Option<Glob>,
+}
+impl ExePattern {
+    fn matches(&self, name: &std::ffi::OsStr) -> bool {
+        self.original.matches(name) || self.with_suffix.as_ref().is_some_and(|g| g.matches(name))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
-    exes: Vec<Glob>,
+    exes: Vec<ExePattern>,
     paths: Vec<Glob>,
     pids: Vec<PidSpec>,
     /// Also include descendants of matched processes.
@@ -30,14 +41,16 @@ impl Filter {
     ) -> Self {
         let mut ex = Vec::new();
         for e in exes {
-            let g = Glob::new(e);
-            // `--filter-exe winword` is accepted as shorthand for `winword.exe`.
-            if g.is_literal() && !e.to_string_lossy().to_lowercase().ends_with(".exe") {
+            let original = Glob::new(e);
+            let with_suffix = (!original.as_str().to_lowercase().ends_with(".exe")).then(|| {
                 let mut alt = e.clone();
                 alt.push(".exe");
-                ex.push(Glob::new(alt));
-            }
-            ex.push(g);
+                Glob::new(alt)
+            });
+            ex.push(ExePattern {
+                original,
+                with_suffix,
+            });
         }
         Filter {
             exes: ex,
@@ -69,15 +82,15 @@ impl Filter {
         missing
     }
 
-    /// `name_lc` / `path_lc` must be lower-case.
+    /// Use original, not pre-folded names so `?` consumes one input scalar.
     pub fn matches(
         &self,
         pid: u32,
         create_time: FileTime,
-        name_lc: impl AsRef<std::ffi::OsStr>,
-        path_lc: impl AsRef<std::ffi::OsStr>,
+        name: impl AsRef<std::ffi::OsStr>,
+        path: impl AsRef<std::ffi::OsStr>,
     ) -> bool {
-        let (name_lc, path_lc) = (name_lc.as_ref(), path_lc.as_ref());
+        let (name, path) = (name.as_ref(), path.as_ref());
         if self.is_empty() {
             return true;
         }
@@ -88,10 +101,10 @@ impl Filter {
         {
             return true;
         }
-        if self.exes.iter().any(|g| g.matches_lc(name_lc)) {
+        if self.exes.iter().any(|g| g.matches(name)) {
             return true;
         }
-        !path_lc.is_empty() && self.paths.iter().any(|g| g.matches_lc(path_lc))
+        !path.is_empty() && self.paths.iter().any(|g| g.matches(path))
     }
 
     /// Running processes whose names resemble an unmatched `--filter-exe` value, e.g. the user
@@ -99,12 +112,11 @@ impl Filter {
     pub fn suggestions(&self, snap: &[SnapEntry]) -> Vec<(String, Vec<String>)> {
         let mut out = Vec::new();
         for g in &self.exes {
-            let any = snap
-                .iter()
-                .any(|e| g.matches_lc(crate::util::lower_os(&e.name)));
+            let any = snap.iter().any(|e| g.matches(&e.name));
             if any {
                 continue;
             }
+            let g = &g.original;
             let stem = g
                 .as_str()
                 .to_lowercase()
@@ -124,14 +136,14 @@ impl Filter {
             out.push((g.as_str().to_string(), similar));
         }
         out.sort();
-        out.dedup_by(|a, b| a.0.trim_end_matches(".exe") == b.0.trim_end_matches(".exe"));
+        out.dedup();
         out
     }
 
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         for g in &self.exes {
-            parts.push(format!("exe={}", g.as_str()));
+            parts.push(format!("exe={}", g.original.as_str()));
         }
         for g in &self.paths {
             parts.push(format!("path={}", g.as_str()));
@@ -204,5 +216,21 @@ mod tests {
         let s = f.suggestions(&snap);
         assert_eq!(s.len(), 1);
         assert!(s[0].1[0].starts_with("WINWORD.EXE"));
+    }
+}
+
+#[test]
+fn pr5_shorthand_is_one_selector() {
+    let snap = vec![SnapEntry {
+        pid: 1,
+        ppid: 0,
+        session_id: 0,
+        create_time: 2,
+        name: "WINWORD.EXE".into(),
+    }];
+    for pattern in ["winword", "w?nword"] {
+        let f = Filter::new(&[pattern.into()], &[], &[], false);
+        assert!(f.matches(1, 2, "winword.exe", ""));
+        assert!(f.suggestions(&snap).is_empty());
     }
 }

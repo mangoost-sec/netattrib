@@ -127,8 +127,11 @@ fn exe_cols(w: usize) -> ExeCols {
     }
 }
 
-/// One PID is shown as-is; several as a count (`[3]`) - the full list is in exports.
-fn pids_label(pids: &[u32]) -> String {
+/// One PID as-is; several as a count. A plus marks a lower bound.
+fn pids_label(pids: &[u32], truncated: bool) -> String {
+    if truncated {
+        return format!("[{}+]", pids.len());
+    }
     match pids {
         [one] => one.to_string(),
         many => format!("[{}]", many.len()),
@@ -171,7 +174,7 @@ fn bytes(n: Option<u64>, coverage: crate::model::Coverage) -> String {
 pub fn render_exe_row(row: &TopRow, e: &Enricher, w: usize, out: &mut String, paint: bool) {
     let c = exe_cols(w);
     let pp = Painter { color: paint };
-    let pids = pids_label(&row.pids);
+    let pids = pids_label(&row.pids, row.pids_truncated);
     let act = row.active.to_string();
     let mut line = format!(
         " {} {} {} {} {} {} {}",
@@ -399,7 +402,18 @@ pub fn render_summary(snap: &TopSnapshot, e: &Enricher, w: usize) -> String {
             let _ = writeln!(
                 out,
                 "{}",
-                ellipsize_end(&format!("   dns: {}", names.join(" ")), w)
+                ellipsize_end(
+                    &format!(
+                        "   dns{}: {}",
+                        if row.dns_truncated || row.dns_omitted > 0 {
+                            " (partial)"
+                        } else {
+                            ""
+                        },
+                        names.join(" ")
+                    ),
+                    w
+                )
             );
         }
     }
@@ -474,6 +488,9 @@ mod tests {
             path: p.path.clone(),
             sample: p.clone(),
             pids: vec![4512],
+            pids_truncated: false,
+            dns_truncated: false,
+            dns_omitted: 0,
             active: 7,
             total: 42,
             tcp: 40,

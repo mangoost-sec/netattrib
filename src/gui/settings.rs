@@ -29,8 +29,8 @@ pub struct Settings {
     pub hide_noise: bool,
     pub keep_history: bool,
     pub network_only: bool,
-    pub scope: Scope,
-    pub language: Language,
+    pub(super) scope: Scope,
+    pub(super) language: Language,
     pub column_widths: ColumnWidths,
 }
 
@@ -47,7 +47,59 @@ impl Default for Settings {
     }
 }
 
+impl std::str::FromStr for Settings {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let bad = "invalid GUI settings";
+        let mut parts = value.split(':');
+        let flag = |s| match s {
+            Some("1") => Ok(true),
+            Some("0") => Ok(false),
+            _ => Err(bad),
+        };
+        let result = Self {
+            hide_noise: flag(parts.next())?,
+            keep_history: flag(parts.next())?,
+            network_only: flag(parts.next())?,
+            scope: match parts.next() {
+                Some("user") => Scope::User,
+                Some("system") => Scope::System,
+                Some("all") => Scope::All,
+                _ => return Err(bad),
+            },
+            language: match parts.next() {
+                Some(code @ ("en" | "ru")) => Language::from_code(code),
+                _ => return Err(bad),
+            },
+            column_widths: parts.next().and_then(parse_widths).ok_or(bad)?,
+        };
+        if parts.next().is_some() {
+            return Err(bad);
+        }
+        Ok(result)
+    }
+}
 impl Settings {
+    fn scope_code(&self) -> &'static str {
+        match self.scope {
+            Scope::All => "all",
+            Scope::User => "user",
+            Scope::System => "system",
+        }
+    }
+    pub(super) fn transfer(&self) -> String {
+        let widths = self.column_widths.map(|w| w.to_string()).join(",");
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.hide_noise as u8,
+            self.keep_history as u8,
+            self.network_only as u8,
+            self.scope_code(),
+            self.language.code(),
+            widths
+        )
+    }
+
     /// Missing or unreadable values keep their defaults.
     pub fn load(storage: Option<&dyn Storage>) -> Self {
         let mut s = Settings::default();
@@ -83,12 +135,7 @@ impl Settings {
         st.set_string(KEY_KEEP_HISTORY, self.keep_history.to_string());
         st.set_string(KEY_NETWORK_ONLY, self.network_only.to_string());
         st.set_string(KEY_LANGUAGE, self.language.code().into());
-        let scope = match self.scope {
-            Scope::All => "all",
-            Scope::User => "user",
-            Scope::System => "system",
-        };
-        st.set_string(KEY_SCOPE, scope.into());
+        st.set_string(KEY_SCOPE, self.scope_code().into());
         let widths: Vec<String> = self
             .column_widths
             .iter()
@@ -175,6 +222,7 @@ mod tests {
                 210.0, 50.0, 120.0, 75.0, 260.0, 80.0, 90.0, 40.0, 100.0, 60.0, 61.0,
             ],
         };
+        assert_eq!(changed.transfer().parse::<Settings>(), Ok(changed));
         changed.save(&mut st);
         assert_eq!(Settings::load(Some(&st)), changed);
         assert_eq!(st.0[KEY_SCOPE], "system");

@@ -410,14 +410,27 @@ pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<PathBuf>, u32>
     }
 }
 
-/// Starts this executable again through the UAC "runas" verb with the same arguments and
-/// working directory. `Err(1223)` (`ERROR_CANCELLED`) means the user declined the prompt.
-pub fn relaunch_elevated() -> Result<(), u32> {
-    let exe = std::env::current_exe().map_err(|e| e.raw_os_error().unwrap_or(0) as u32)?;
-    let args: Vec<OsString> = std::env::args_os()
-        .skip(1)
+fn relaunch_args(
+    args: impl Iterator<Item = OsString>,
+    settings: &super::Settings,
+) -> Vec<OsString> {
+    let mut args: Vec<_> = args
+        .filter(|a| !a.as_encoded_bytes().starts_with(b"--gui-settings="))
         .map(|a| quote_native(&a))
         .collect();
+    // Explorer normally starts without arguments. Keep that implicit GUI choice.
+    if args.is_empty() {
+        args.push("--gui".into());
+    }
+    args.insert(0, format!("--gui-settings={}", settings.transfer()).into());
+    args
+}
+
+/// Starts this executable again through the UAC "runas" verb with the same arguments and
+/// working directory. `Err(1223)` (`ERROR_CANCELLED`) means the user declined the prompt.
+pub fn relaunch_elevated(settings: &super::Settings) -> Result<(), u32> {
+    let exe = std::env::current_exe().map_err(|e| e.raw_os_error().unwrap_or(0) as u32)?;
+    let args = relaunch_args(std::env::args_os().skip(1), settings);
     let dir = std::env::current_dir().unwrap_or_default();
     let (exe, args, dir) = (
         wide_os(exe.as_os_str()),
@@ -715,5 +728,19 @@ fn pr4b_wide_quoted_argument() {
     assert_eq!(
         quote_native(&arg).encode_wide().collect::<Vec<_>>(),
         [34, 97, 32, 0xd800, 92, 92, 34]
+    );
+}
+
+#[test]
+fn pr5_relaunch_settings_replace_old_values() {
+    let mut settings = super::Settings::default();
+    let first = relaunch_args(std::iter::empty(), &settings);
+    settings.hide_noise = !settings.hide_noise;
+    let next = relaunch_args(first.into_iter(), &settings);
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[1], "--gui");
+    assert_eq!(
+        next[0],
+        std::ffi::OsString::from(format!("--gui-settings={}", settings.transfer()))
     );
 }

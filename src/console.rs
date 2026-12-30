@@ -6,8 +6,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetConsoleProcessList, GetConsoleScreenBufferInfo, GetStdHandle,
     SetConsoleCtrlHandler, SetConsoleMode, WriteConsoleA, CONSOLE_SCREEN_BUFFER_INFO,
-    ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_ERROR_HANDLE,
-    STD_OUTPUT_HANDLE,
+    ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -33,18 +32,13 @@ pub fn stdout_is_console() -> bool {
 
 /// Enables ANSI escape processing (Windows 10 1511+). Returns false on legacy consoles.
 pub fn enable_vt() -> bool {
-    let mut ok = true;
-    for h in [stdout_handle(), unsafe { GetStdHandle(STD_ERROR_HANDLE) }] {
-        let mut mode = 0u32;
-        if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
-            continue;
-        }
-        let want = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT;
-        if unsafe { SetConsoleMode(h, want) } == 0 {
-            ok = false;
-        }
+    let h = stdout_handle();
+    let mut mode = 0;
+    if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+        return false;
     }
-    ok
+    let want = mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT;
+    unsafe { SetConsoleMode(h, want) != 0 }
 }
 
 /// Visible window size `(columns, rows)`; `None` when stdout is not a console.

@@ -609,7 +609,7 @@ impl ConsumerThread {
     }
 }
 
-pub fn enable_providers(s: &EtwSession, bytes: bool) -> Result<(), (String, u32)> {
+pub fn enable_providers(s: &EtwSession, bytes: bool) -> Result<bool, (String, u32)> {
     let mut net_ids: Vec<u16> = KN_LIFECYCLE.to_vec();
     net_ids.extend_from_slice(&KN_UDP_DATA);
     if bytes {
@@ -620,13 +620,16 @@ pub fn enable_providers(s: &EtwSession, bytes: bool) -> Result<(), (String, u32)
     s.enable(&KERNEL_NETWORK, KN_KEYWORD_IPV4 | KN_KEYWORD_IPV6, &net_ids)
         .map_err(|e| ("Microsoft-Windows-Kernel-Network".to_string(), e))?;
     // DNS-Client is optional enrichment; failure is not fatal.
-    if let Err(e) = s.enable(&DNS_CLIENT, u64::MAX, &[3008]) {
-        eprintln!(
-            "netattrib: warning: DNS-Client provider not enabled (error {}); domains via PTR only",
-            e
-        );
+    Ok(dns_enabled(s.enable(&DNS_CLIENT, u64::MAX, &[3008])))
+}
+fn dns_enabled(result: Result<(), u32>) -> bool {
+    if let Err(e) = result {
+        crate::note(format!(
+            "warning: DNS-Client provider not enabled (error {e}); passive DNS unavailable"
+        ));
+        return false;
     }
-    Ok(())
+    true
 }
 
 pub fn start_consumer(session: &EtwSession, ctx: Arc<Consumer>) -> Result<ConsumerThread, String> {
@@ -953,4 +956,9 @@ mod tests {
         assert!(parse_kernel_network(26, &[0u8; 30], 0).is_none());
         assert!(parse_kernel_network(18, &[0u8; 64], 0).is_none()); // TCPCopy ignored
     }
+}
+
+#[test]
+fn pr5_dns_disabled() {
+    assert!(!dns_enabled(Err(5)));
 }

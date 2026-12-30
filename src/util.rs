@@ -145,7 +145,7 @@ impl Glob {
     pub fn new(pattern: impl AsRef<std::ffi::OsStr>) -> Self {
         let pattern = pattern.as_ref();
         Glob {
-            pat: scalars(&lower_os(pattern)),
+            pat: scalars(pattern),
             raw: pattern.to_string_lossy().into_owned(),
         }
     }
@@ -154,17 +154,21 @@ impl Glob {
         &self.raw
     }
 
-    pub fn is_literal(&self) -> bool {
-        !self.pat.iter().any(|&c| c == '*' as u32 || c == '?' as u32)
-    }
-
-    /// `text` must already be lower-cased by the caller (hot path, avoids re-allocating).
-    pub fn matches_lc(&self, text: impl AsRef<std::ffi::OsStr>) -> bool {
+    /// Wildcards consume original scalars (or a single unpaired UTF-16 unit).
+    /// Compare the full lowercase expansion only for literal scalar pairs.
+    pub fn matches(&self, text: impl AsRef<std::ffi::OsStr>) -> bool {
+        fn same(a: u32, b: u32) -> bool {
+            a == b
+                || match (char::from_u32(a), char::from_u32(b)) {
+                    (Some(x), Some(y)) => x.to_lowercase().eq(y.to_lowercase()),
+                    _ => false,
+                }
+        }
         let t = scalars(text.as_ref());
         let (p, mut pi, mut ti) = (&self.pat, 0usize, 0usize);
         let (mut star, mut mark) = (usize::MAX, 0usize);
         while ti < t.len() {
-            if pi < p.len() && (p[pi] == '?' as u32 || p[pi] == t[ti]) {
+            if pi < p.len() && (p[pi] == '?' as u32 || same(p[pi], t[ti])) {
                 pi += 1;
                 ti += 1;
             } else if pi < p.len() && p[pi] == '*' as u32 {
@@ -299,16 +303,16 @@ mod tests {
     #[test]
     fn glob_matching() {
         let g = Glob::new("WinWord*");
-        assert!(g.matches_lc("winword.exe"));
-        assert!(!g.matches_lc("excel.exe"));
+        assert!(g.matches("winword.exe"));
+        assert!(!g.matches("excel.exe"));
         let g = Glob::new("*\\office16\\*.exe");
-        assert!(g.matches_lc("c:\\program files\\microsoft office\\root\\office16\\winword.exe"));
+        assert!(g.matches("c:\\program files\\microsoft office\\root\\office16\\winword.exe"));
         let g = Glob::new("w?nword.exe");
-        assert!(g.matches_lc("winword.exe"));
-        assert!(!g.matches_lc("winword.exe.bak"));
-        assert!(Glob::new("*").matches_lc(""));
-        assert!(Glob::new("a*b*c").matches_lc("axxbyyc"));
-        assert!(!Glob::new("a*b*c").matches_lc("axxbyy"));
+        assert!(g.matches("winword.exe"));
+        assert!(!g.matches("winword.exe.bak"));
+        assert!(Glob::new("*").matches(""));
+        assert!(Glob::new("a*b*c").matches("axxbyyc"));
+        assert!(!Glob::new("a*b*c").matches("axxbyy"));
     }
 
     #[test]

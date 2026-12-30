@@ -80,6 +80,8 @@ struct Cli {
     /// capture options (filters, --no-etw, --include-loopback, --log, --summary, ...).
     #[arg(long, conflicts_with_all = ["group", "json_lines", "csv", "output", "duration"])]
     gui: bool,
+    #[arg(long, hide = true, require_equals = true, requires = "gui")]
+    gui_settings: Option<gui::Settings>,
 
     /// Stay in the console even without other arguments (live table of all connections).
     #[arg(long = "no-gui", conflicts_with = "gui")]
@@ -90,8 +92,7 @@ struct Cli {
     #[arg(short = 'e', long = "filter-exe", value_name = "NAME")]
     filter_exe: Vec<std::ffi::OsString>,
 
-    /// Mode A: only this process instance (repeatable). Bound to the instance's creation
-    /// time, so a recycled PID never matches.
+    /// Match an instance found at startup (repeatable). If absent, match the bare PID.
     #[arg(short = 'p', long = "filter-pid", value_name = "PID")]
     filter_pid: Vec<u32>,
 
@@ -441,8 +442,11 @@ fn run(cli: Cli) -> Result<(), String> {
         Format::Table
     };
     let stdout_console = cli.output.is_none() && console::stdout_is_console();
-    let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none() && console::enable_vt();
-    let tui = cli.group && format == Format::Table && stdout_console;
+    let (color, tui) = display_modes(
+        cli.no_color || std::env::var_os("NO_COLOR").is_some(),
+        cli.group && format == Format::Table && stdout_console,
+        console::enable_vt,
+    );
     let gui = cli.gui;
     if gui {
         gui::detach_private_console();
@@ -488,6 +492,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // ETW first, snapshot second: any process born in between shows up in both and is
     // de-duplicated by (pid, create_time) - there is no blind window.
     use gui::EtwUnavailable;
+    let mut dns_client = false;
     let mut etw_reason = EtwUnavailable::default();
     let session = if cli.no_etw {
         etw_reason = EtwUnavailable::Disabled;
@@ -505,7 +510,10 @@ fn run(cli: Cli) -> Result<(), String> {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_CANCELLED};
         match EtwSession::start(&name) {
             Ok(s) => match etw::enable_providers(&s, !cli.no_bytes) {
-                Ok(()) => Some(Arc::new(s)),
+                Ok(enabled) => {
+                    dns_client = enabled;
+                    Some(Arc::new(s))
+                }
                 Err((prov, e)) => {
                     s.stop().map_err(|code| format!("{prov} enable failed (error {e}); ControlTrace STOP failed (error {code})"))?;
                     etw_reason = EtwUnavailable::Provider(prov, e);
@@ -696,6 +704,9 @@ fn run(cli: Cli) -> Result<(), String> {
         let info = gui::Info {
             reserved,
             etw: etw_on,
+            dns_client,
+            ptr: dns.ptr_enabled(),
+            initial_settings: cli.gui_settings,
             tcp_bytes: etw_on && !cli.no_bytes,
             hash_images: cli.hash,
             elevated,
@@ -1223,4 +1234,24 @@ fn pr4b_wide_path_filter() {
     let arg = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd800]);
     let opts = Cli::try_parse_from(["x".into(), "--filter-path".into(), arg.clone()]).unwrap();
     assert_eq!(std::ffi::OsStr::new(&opts.filter_path[0]), arg);
+}
+
+fn display_modes(disabled: bool, interactive: bool, vt: impl FnOnce() -> bool) -> (bool, bool) {
+    let supported = (interactive || !disabled) && vt();
+    (!disabled && supported, interactive && supported)
+}
+#[test]
+fn pr5_nocolor_cursor() {
+    assert_eq!(display_modes(true, true, || false), (false, false));
+    assert_eq!(display_modes(true, true, || true), (false, true));
+}
+#[test]
+fn pr5_settings_transfer() {
+    use clap::Parser;
+    assert!(Cli::try_parse_from([
+        "x",
+        "--gui",
+        "--gui-settings=1:0:1:user:ru:210,50,120,75,260,80,90,40,100,60,61"
+    ])
+    .is_ok());
 }

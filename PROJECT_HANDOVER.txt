@@ -12,7 +12,7 @@ x86_64-pc-windows-msvc; Rust 1.95 minimum from Cargo.toml. The aarch64 MSVC flag
 exist but are not evidence of working ARM64 capture or inspection.
 
 ARCHITECTURE
-1. main.rs tries to start a private NetAttrib-<pid> ETW session before seeding
+1. main.rs tries to start a separate real-time NetAttrib-<pid> ETW session before seeding
    ProcessTable from the system snapshot. Kernel-Network provides lifecycle/bytes;
    Kernel-Process provides generations, and DNS-Client provides observed names.
    Session startup or mandatory provider failure (or --no-etw) selects polling.
@@ -30,13 +30,15 @@ ARCHITECTURE
    by image. A poll-discovered TCP socket can wait 3 s for ETW to claim its open
    or close; byte events alone do not relabel a startup snapshot. Preserve
    open-before-state/close ordering. Record outboxes go to a bounded channel via
-   try_send after releasing State; slow sinks must not block capture.
-4. dns.rs stores passive names by IP, preferring the querying PID, then another
-   observed name, then PTR. Background PTR lookups use a bounded, deduplicated
-   queue. The writer may briefly hold records in FIFO order for PTR. Names are
-   hints, not process identity; DoH and private resolvers may bypass DNS-Client.
+   try_send under the State mutex in commit order. Never perform sink I/O under it.
+4. dns.rs snapshots time-eligible passive evidence per flow: dns-client for a
+   matching generation, dns-ip-hint for another or unknown owner. PTR is a fallback;
+   included flows may prefetch even on a passive hit unless --no-rdns. FIFO waiting
+   starts at enqueue and can end early at 1024 records or about 4 MiB. No domain is
+   guaranteed. Local caps do not bound total live flows or historical executable keys.
 5. In GUI mode Feed consumes records, retains closed-flow inputs and forwards
-   --log. gui-sampler takes engine data roughly once a second, builds the tree,
+   --log via a separate bounded try_send, counting losses. Clear records a sequence
+   watermark covering upstream backlog. gui-sampler takes engine data roughly once a second, builds the tree,
    loopback pairs, bind rows and closed history, then publishes an Arc<Snapshot>.
    The renderer clones that Arc, never locks State. Snapshot rows are not mutated
    in place; shared Process objects can acquire enrichment or an exit timestamp.
@@ -83,7 +85,8 @@ MODULE MAP (src/)
                        FILETIME, strings, globs and formatting.
   Outside src: build.rs embeds icon, version and asInvoker manifest;
   .cargo/config.toml sets static CRT and linker mitigations. The scripts provide
-  ETW smoke, asset generation and ZIP/checksum packaging (recreates dist/).
+  ETW smoke, offline script checks, asset generation and ZIP/checksum packaging.
+  Static CRT does not mean static PE; Windows DLL imports remain.
 
 INVARIANTS AND GOTCHAS
 - Identity is (PID, creation FILETIME), exposed as gui::snapshot::Ident. FlowKey
@@ -116,7 +119,7 @@ INVARIANTS AND GOTCHAS
   Connections widths to %APPDATA%\netattrib\data\app.ron, or the pre-existing
   netattrib.settings.ron beside the exe. Port layout, column order and filters
   are session-only. A language switch clears filters on localized Connection
-  Domain and Port State values. Save before UAC relaunch.
+  Domain and Port State values. UAC relaunch passes current settings directly.
 
 BUILD AND SMOKE (from repository root, x64 Windows)
   Requires Rust/MSVC and Visual Studio C++ Build Tools with Windows SDK (rc.exe).
@@ -136,52 +139,34 @@ BUILD AND SMOKE (from repository root, x64 Windows)
   and five short TCP connections, checks ETW source, exact attribution/dedup,
   orientation, bytes and DNS, and overwrites selftest-result.txt.
 
-REVIEW AND VERIFICATION — 2026-12-05
-Rust 1.95 x64 Windows: cargo test passed (112 passed, 3 ignored), the explicit
-x64 release build passed, and the resulting binary passed a short polling-only
-CLI smoke. All three PowerShell scripts parsed successfully. Clippy exited 0
-with two distinct warnings: Headers::cell has eight arguments (gui/table.rs:119)
-and the IsWow64Process2 transmute uses an inferred source type
-(process/details/peb.rs:109). No application code changed. Elevated ETW and
-interactive GUI smoke were not run; unit tests do not establish either.
-
-Findings from source inspection:
-- Attribution: pending ETW entries discard disconnects and suppress subsequent
-  events from different owners on the tuple, then open from the first event
-  (aggregate.rs:467, :520). A synthetic <exited> owner inserted into generation
-  history can also shadow a late real process-start (process/mod.rs:248, :305).
-  Cover both with event-ordering regression tests before changing reconciliation.
-- Destructive actions: Close Connection validates a sampled row but passes only
-  the endpoint tuple to SetTcpEntry, which cannot distinguish a reused tuple
-  (gui/mod.rs:1535; gui/native.rs:101). Terminate normally rechecks generation
-  on the same handle, but bypasses that check for zero creation time and proceeds
-  if critical-status lookup fails (gui/native.rs:143). Not exercised live.
-- Image trust: MSIX fallback derives a package name from the path and checks
-  the staged package origin, without verifying membership of the opened file
-  (process/signature.rs:96, :149). Do not treat that label as verified file
-  trust. Hash/signature enrichment reads the current file at the path, not
-  necessarily the image bytes the process loaded (process/enrich.rs:73).
-- Capture gaps: IP Helper drops IPv6 scope IDs and model::canonical would strip
-  them too; ETW endpoints are also unscoped. Same link-local endpoints on
-  different interfaces can collapse (capture/iphlp.rs:95, :125; model.rs:270).
-  An unsuccessful UDP sample is handled as an empty one, expiring known binds
-  until the next successful poll (main.rs:607; aggregate.rs:857).
-- Provenance: historical loopback pairing uses reversed endpoint tuples rather
-  than overlapping flow lifetimes (gui/snapshot.rs:419). Passive DNS and some
-  CLI service labels use PID-level hints (dns.rs:102; output/mod.rs:52); the
-  GUI DNS tooltip overstates per-process provenance (gui/mod.rs:1428).
-  --tree inheritance checks creation but not parent exit time (process/mod.rs:220).
-- GUI/CLI contract gaps: unknown byte counters export as numeric zero
-  (gui/export.rs:112, :151); completed token lookup failure classifies a live
-  process as System regardless of session (gui/snapshot.rs:150); row "Show only"
-  can retain the tree's include-descendants flag (gui/mod.rs:1530). A pending
-  Environment request can complete into a later tab visit (gui/inspect/deep.rs:79,
-  :103). Unavailable Port owners render a label but filter as blanks
-  (gui/ports.rs:74, :207); the collapsed child badge can count the parent or
-  be suppressed by its flows (gui/mod.rs:1307, :2181).
-- Output errors: --summary and grouped output do not propagate post-open
-  write/flush failures; a stream with no surviving sinks requests stop without
-  returning an error to main (main.rs:525, :762; output/mod.rs:498).
+AUDIT STACK — VERIFICATION AND OPERATING CONTRACT
+- Windows x64 MSVC, cargo test --frozen: 232 passed, 3 ignored. Release check and
+  Clippy --all-targets passed; existing warnings remain at gui/table.rs:119 and
+  process/details/peb.rs:109. Historical live results are not current verification.
+  Run scripts/test-etw-selftest.ps1 and scripts/test-package-release.ps1 offline.
+  Remaining live checks: ETW, provider fallback/loss, polling and PID churn,
+  UI and UAC, TUI capability/resize, release PE and slow native I/O under load.
+- The logger is neither private in-process nor NT Kernel Logger. Normal STOP uses
+  the acquired handle. Panic hook and console-close cleanup are best effort. Never
+  stop a session on PID-shaped name alone. Check EventsLost and RealTimeBuffersLost
+  separately; stale or unavailable is not zero.
+- New bindings require creation <= event < known exit, with no synthetic owner as
+  evidence. Only existing flows can consume a corroborated tail. Reconcile replay
+  per event, including unresolved suffixes. Force replay after producers stop,
+  snapshot before shutdown closes. Incremental cursor is a mutation sequence.
+  Source::Snapshot is first-sample evidence; data alone cannot promote it to ETW.
+- Keep native wide units through identity, filtering, lookups and shell actions.
+  Display text is not an I/O path. Offline file/catalog verification can yield
+  Unavailable; package provenance is not file trust. Hashes refer to current files.
+- M5 changes the wire schema: Option<u64> byte counts (JSON null, CSV blank, UI
+  dash) and bytes_coverage full/udp_only/unavailable. Preserve measured zero. CSV
+  text and Copy Row are spreadsheet-safe by default; --csv --raw-csv opts out.
+  Use --json-lines for lossless structured output. DNS answers have no implied
+  transport endpoint. Check evidence truncation flags and start a fresh CSV after
+  schema changes. The crate version is unchanged pending a release decision.
+- Close Connection still has a final tuple-reuse race inherent to SetTcpEntry.
+  Preserve creation-time and same-handle criticality checks for process actions.
+  Do not exercise destructive or elevated controls in automated capture tests.
 
 EXTENSION POINTS (proposals, not current features)
 - Docker/WSL: add optional, asynchronous runtime metadata beside process

@@ -177,8 +177,10 @@ pub fn json_record(out: &mut String, r: &Record, e: &Enricher) {
     let p = &r.proc;
     let domain = e.domain(r);
     let services = e.services(p);
+    let transport = r.kind != EventKind::Dns;
     let ip_version = if r.key.local.is_ipv4() { 4 } else { 6 };
-    let remote_ip = (!r.key.remote.ip().is_unspecified()).then(|| r.key.remote.ip().to_string());
+    let remote_ip =
+        (transport && !r.key.remote.ip().is_unspecified()).then(|| r.key.remote.ip().to_string());
     let mut o = Obj::new(out);
     o.str("ts", &iso8601(r.ts))
         .str("event", r.kind.label())
@@ -201,18 +203,24 @@ pub fn json_record(out: &mut String, r: &Record, e: &Enricher) {
                 "UDP"
             },
         )
-        .num("ip_version", ip_version)
-        .str("local_ip", &r.key.local.ip().to_string())
-        .num("local_port", r.key.local.port() as u64)
+        .number("ip_version", transport.then_some(ip_version))
+        .opt(
+            "local_ip",
+            transport.then(|| r.key.local.ip().to_string()).as_deref(),
+        )
+        .number("local_port", transport.then_some(r.key.local.port() as u64))
         .opt("remote_ip", remote_ip.as_deref())
-        .num("remote_port", r.key.remote.port() as u64)
+        .number(
+            "remote_port",
+            transport.then_some(r.key.remote.port() as u64),
+        )
         .opt("domain", domain.as_ref().map(|d| &*d.0))
         .opt(
             "domain_source",
             domain.as_ref().and_then(|d| d.1).map(|s| s.label()),
         )
         .str("state", &state_label(r))
-        .str("direction", r.direction.label())
+        .opt("direction", transport.then_some(r.direction.label()))
         .str("bytes_coverage", r.coverage.label())
         .number("bytes_sent", r.bytes_sent)
         .number("bytes_recv", r.bytes_recv)
@@ -239,7 +247,7 @@ pub fn json_record(out: &mut String, r: &Record, e: &Enricher) {
 
 pub const CSV_HEADER: &str = "ts,event,pid,ppid,process,path,user,sid,sha256,services,proto,local_ip,local_port,\
 remote_ip,remote_port,domain,domain_source,state,direction,bytes_coverage,bytes_sent,bytes_recv,retransmits,duration_ms,source,\
-attribution,reason";
+attribution,reason,dns_status,answers";
 
 pub fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -306,7 +314,7 @@ pub fn csv_record(out: &mut String, r: &Record, e: &Enricher, raw: bool) {
     } else {
         r.key.remote.ip().to_string()
     };
-    let fields: [String; 27] = [
+    let mut fields: [String; 29] = [
         iso8601(r.ts),
         r.kind.label().into(),
         p.pid.to_string(),
@@ -338,7 +346,25 @@ pub fn csv_record(out: &mut String, r: &Record, e: &Enricher, raw: bool) {
         r.source.label().into(),
         r.attribution.label().into(),
         r.reason.map(|x| x.label()).unwrap_or("").into(),
+        r.dns
+            .as_ref()
+            .map(|d| d.status.to_string())
+            .unwrap_or_default(),
+        r.dns
+            .as_ref()
+            .map(|d| {
+                d.addrs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .unwrap_or_default(),
     ];
+    if r.kind == EventKind::Dns {
+        fields[11..=14].fill(String::new());
+        fields[18].clear();
+    }
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -398,6 +424,15 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
         .opt("user", user_display(p))
         .opt("sha256", p.sha256())
         .raw("pids", &format!("[{}]", pids.join(",")))
+        .raw(
+            "pids_truncated",
+            if row.pids_truncated { "true" } else { "false" },
+        )
+        .raw(
+            "dns_truncated",
+            if row.dns_truncated { "true" } else { "false" },
+        )
+        .num("dns_omitted", row.dns_omitted as u64)
         .num("active", row.active as u64)
         .num("connections", row.total)
         .num("tcp", row.tcp)
@@ -416,7 +451,7 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
 
 pub const CSV_AGG_HEADER: &str =
     "ts,event,process,path,user,pids,active,connections,tcp,udp,bytes_coverage,bytes_sent,bytes_recv,\
-unique_remotes,top_remotes,dns_queries,first_seen,last_seen";
+unique_remotes,top_remotes,dns_queries,first_seen,last_seen,pids_truncated,dns_truncated,dns_omitted";
 
 pub fn csv_aggregate(
     out: &mut String,
@@ -444,7 +479,7 @@ pub fn csv_aggregate(
         .iter()
         .map(|(n, c)| format!("{}({})", n, c))
         .collect();
-    let fields: [String; 18] = [
+    let fields: [String; 21] = [
         iso8601(ts),
         kind.into(),
         row.name.clone(),
@@ -467,6 +502,9 @@ pub fn csv_aggregate(
         dns.join(";"),
         iso8601(row.first_seen),
         iso8601(row.last_seen),
+        row.pids_truncated.to_string(),
+        row.dns_truncated.to_string(),
+        row.dns_omitted.to_string(),
     ];
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {
@@ -772,8 +810,8 @@ mod tests {
 
     #[test]
     fn csv_header_matches_field_count() {
-        assert_eq!(CSV_HEADER.split(',').count(), 27);
-        assert_eq!(CSV_AGG_HEADER.split(',').count(), 18);
+        assert_eq!(CSV_HEADER.split(',').count(), 29);
+        assert_eq!(CSV_AGG_HEADER.split(',').count(), 21);
     }
 }
 
