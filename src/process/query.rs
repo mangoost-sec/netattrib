@@ -283,12 +283,11 @@ pub struct UserInfo {
     pub account: Option<String>,
 }
 
+pub type Accounts = HashMap<String, (Instant, Option<String>)>;
+
 /// Owner of the process token. Requires `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`;
 /// typically fails non-elevated for SYSTEM/service processes (reported as unknown).
-pub fn token_user(
-    h: &Handle,
-    account_cache: &mut HashMap<String, Option<String>>,
-) -> Option<UserInfo> {
+pub fn token_user(h: &Handle, account_cache: &mut Accounts) -> Option<UserInfo> {
     let mut tok: HANDLE = std::ptr::null_mut();
     if unsafe { OpenProcessToken(h.0, TOKEN_QUERY, &mut tok) } == 0 {
         return None;
@@ -323,10 +322,20 @@ pub fn token_user(
     };
     unsafe { LocalFree(sid_str as *mut _) };
     let sid = sid?;
-    let account = account_cache
-        .entry(sid.clone())
-        .or_insert_with(|| lookup_account(psid))
-        .clone();
+    let account = if let Some((_, a)) = account_cache
+        .get(&sid)
+        .filter(|(until, _)| *until > Instant::now())
+    {
+        a.clone()
+    } else {
+        let a = lookup_account(psid);
+        super::enrich::trim_cache(account_cache, |v| v.0);
+        account_cache.insert(
+            sid.clone(),
+            (Instant::now() + Duration::from_secs(900), a.clone()),
+        );
+        a
+    };
     Some(UserInfo { sid, account })
 }
 

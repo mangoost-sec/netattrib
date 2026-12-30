@@ -32,6 +32,7 @@ const NAMES_PER_IP: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainSource {
     DnsClient,
+    IpHint,
     Ptr,
 }
 
@@ -39,14 +40,22 @@ impl DomainSource {
     pub fn label(&self) -> &'static str {
         match self {
             DomainSource::DnsClient => "dns-client",
+            DomainSource::IpHint => "dns-ip-hint",
             DomainSource::Ptr => "ptr",
         }
     }
 }
 
+pub type Evidence = (Arc<str>, DomainSource);
+struct Observation {
+    pid: u32,
+    created: u64,
+    ts: u64,
+    name: Arc<str>,
+    expires: Instant,
+}
 struct PassiveEntry {
-    /// Most recent first: `(pid, name)`.
-    names: Vec<(u32, Arc<str>)>,
+    names: Vec<Observation>,
     expires: Instant,
 }
 
@@ -59,6 +68,9 @@ struct PtrEntry {
 pub struct DnsStats {
     pub passive_answers: AtomicU64,
     pub ptr_lookups: AtomicU64,
+    pub ptr_errors: AtomicU64,
+    pub ptr_negative: AtomicU64,
+    pub forced: AtomicU64,
     pub ptr_hits: AtomicU64,
     pub ptr_dropped: AtomicU64,
 }
@@ -111,8 +123,11 @@ impl Dns {
         dns
     }
 
-    /// Records the answer of a DNS query made by `pid`.
+    #[cfg(test)]
     pub fn observe_answer(&self, pid: u32, name: &str, addrs: &[IpAddr]) -> bool {
+        self.observe(pid, 1, 1, name, addrs)
+    }
+    pub fn observe(&self, pid: u32, created: u64, ts: u64, name: &str, addrs: &[IpAddr]) -> bool {
         if addrs.is_empty() {
             return true;
         }
@@ -126,9 +141,26 @@ impl Dns {
                 names: Vec::new(),
                 expires,
             });
+            let now = Instant::now();
+            if e.expires <= now {
+                e.names.clear();
+            }
             e.expires = expires;
-            e.names.retain(|(p, n)| !(*p == pid && *n == name));
-            e.names.insert(0, (pid, name.clone()));
+            e.names.retain(|n| {
+                n.expires > now
+                    && !(n.pid == pid && n.created == created && n.name == name && n.ts <= ts)
+            });
+            e.names.insert(
+                0,
+                Observation {
+                    pid,
+                    created,
+                    ts,
+                    name: name.clone(),
+                    expires,
+                },
+            );
+            e.names.sort_by_key(|n| std::cmp::Reverse(n.ts));
             e.names.truncate(NAMES_PER_IP);
         }
         self.stats.passive_answers.fetch_add(1, Ordering::Relaxed);
@@ -138,31 +170,39 @@ impl Dns {
         true
     }
 
-    /// Non-blocking. Prefers the name *this* process resolved, then any process's, then PTR.
-    /// A miss schedules a background PTR lookup.
-    pub fn lookup(&self, ip: IpAddr, pid: u32) -> Option<(Arc<str>, DomainSource)> {
+    /// Select only evidence available by the observation time. A PID without
+    /// generation evidence cannot support an own-instance claim.
+    pub fn evidence(&self, ip: IpAddr, pid: u32, created: u64, ts: u64) -> Option<Evidence> {
         let now = Instant::now();
-        {
-            let map = capture_lock(self.passive.lock())?;
-            if let Some(e) = map.get(&ip).filter(|e| e.expires > now) {
-                let hit = e
-                    .names
-                    .iter()
-                    .find(|(p, _)| *p == pid)
-                    .or_else(|| e.names.first());
-                if let Some((_, n)) = hit {
-                    return Some((n.clone(), DomainSource::DnsClient));
-                }
-            }
+        let map = capture_lock(self.passive.lock())?;
+        let matches = map
+            .get(&ip)?
+            .names
+            .iter()
+            .filter(|n| n.expires > now && n.ts <= ts);
+        let own = |n: &Observation| created != 0 && n.pid == pid && n.created == created;
+        let hit = matches.rev().max_by_key(|n| (own(n), n.ts))?;
+        Some((
+            hit.name.clone(),
+            if own(hit) {
+                DomainSource::DnsClient
+            } else {
+                DomainSource::IpHint
+            },
+        ))
+    }
+    #[cfg(test)]
+    pub fn lookup(&self, ip: IpAddr, pid: u32) -> Option<Evidence> {
+        self.evidence(ip, pid, 1, u64::MAX)
+    }
+
+    pub fn domain(&self, ip: IpAddr, passive: &Option<Evidence>) -> Option<Evidence> {
+        if let Some(hit) = passive {
+            return Some(hit.clone());
         }
-        {
-            let map = capture_lock(self.ptr.lock())?;
-            if let Some(e) = map.get(&ip).filter(|e| e.expires > now) {
-                return e.name.clone().map(|n| (n, DomainSource::Ptr));
-            }
-        }
-        self.prefetch(ip);
-        None
+        let map = capture_lock(self.ptr.lock())?;
+        let e = map.get(&ip).filter(|e| e.expires > Instant::now())?;
+        e.name.clone().map(|n| (n, DomainSource::Ptr))
     }
 
     /// True while a PTR lookup for `ip` is queued or running.
@@ -199,29 +239,35 @@ impl Dns {
         }
     }
 
-    fn store_ptr(&self, ip: IpAddr, name: Option<String>) {
-        let ttl = if name.is_some() {
-            PTR_POSITIVE_TTL
-        } else {
-            PTR_NEGATIVE_TTL
+    fn store_ptr(&self, ip: IpAddr, result: Result<String, i32>) {
+        use windows_sys::Win32::Networking::WinSock::{WSAHOST_NOT_FOUND, WSANO_DATA};
+        let (name, ttl) = match result {
+            Ok(n) => (Some(n), PTR_POSITIVE_TTL),
+            Err(WSAHOST_NOT_FOUND | WSANO_DATA) => {
+                self.stats.ptr_negative.fetch_add(1, Ordering::Relaxed);
+                (None, PTR_NEGATIVE_TTL)
+            }
+            Err(_) => {
+                self.stats.ptr_errors.fetch_add(1, Ordering::Relaxed);
+                (None, Duration::from_secs(5))
+            }
         };
-        let Some(mut map) = capture_lock(self.ptr.lock()) else {
-            return;
-        };
-        map.insert(
-            ip,
-            PtrEntry {
-                name: name.map(|n| Arc::from(n.to_lowercase())),
-                expires: Instant::now() + ttl,
-            },
-        );
-        if map.len() > MAX_ENTRIES {
-            evict(&mut map, |e| e.expires);
+        if let Some(mut map) = capture_lock(self.ptr.lock()) {
+            map.insert(
+                ip,
+                PtrEntry {
+                    name: name.map(|n| Arc::from(n.to_lowercase())),
+                    expires: Instant::now() + ttl,
+                },
+            );
+            if map.len() > MAX_ENTRIES {
+                evict(&mut map, |e| e.expires);
+            }
         }
-        drop(map);
-        if let Some(mut set) = capture_lock(self.inflight.lock()) {
-            set.remove(&ip);
-        }
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip);
     }
 }
 
@@ -255,7 +301,7 @@ fn ptr_worker(dns: std::sync::Weak<Dns>, rx: Arc<Mutex<Receiver<IpAddr>>>, _wins
         let name = reverse_lookup(ip);
         let Some(dns) = dns.upgrade() else { return };
         dns.stats.ptr_lookups.fetch_add(1, Ordering::Relaxed);
-        if name.is_some() {
+        if name.is_ok() {
             dns.stats.ptr_hits.fetch_add(1, Ordering::Relaxed);
         }
         dns.store_ptr(ip, name);
@@ -287,7 +333,7 @@ fn sockaddr(ip: IpAddr) -> (SockAddrBuf, i32) {
     }
 }
 
-pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
+pub fn reverse_lookup(ip: IpAddr) -> Result<String, i32> {
     let (sa, len) = sockaddr(ip);
     let mut host = vec![0u16; 1025];
     let rc = unsafe {
@@ -302,10 +348,12 @@ pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
         )
     };
     if rc != 0 {
-        return None;
+        return Err(rc);
     }
     let h = from_wide(&host);
-    (!h.is_empty() && h.parse::<IpAddr>().is_err()).then_some(h)
+    (!h.is_empty() && h.parse::<IpAddr>().is_err())
+        .then_some(h)
+        .ok_or(windows_sys::Win32::Networking::WinSock::WSAEINVAL)
 }
 
 /// Parses DNS-Client `QueryResults`, e.g.
@@ -375,4 +423,38 @@ mod tests {
 #[test]
 fn pr2b_failed_winsock_disables_ptr() {
     assert!(Dns::with_startup(true, 1, || 10091).queue.is_none());
+}
+
+#[test]
+fn pr3_expired_bucket() {
+    let d = Dns::new(false, 0);
+    let ip = "192.0.2.1".parse().unwrap();
+    d.observe_answer(100, "old", &[ip]);
+    d.passive.lock().unwrap().get_mut(&ip).unwrap().expires = Instant::now();
+    d.observe_answer(200, "new", &[ip]);
+    assert_eq!(&*d.lookup(ip, 100).unwrap().0, "new");
+}
+#[test]
+fn pr3_transient_backoff() {
+    let d = Dns::new(false, 0);
+    let ip = "192.0.2.1".parse().unwrap();
+    for code in [11002, 11001] {
+        d.inflight.lock().unwrap().insert(ip);
+        d.store_ptr(ip, Err(code));
+        assert!(!d.in_flight(&ip));
+        let ttl = d.ptr.lock().unwrap()[&ip]
+            .expires
+            .saturating_duration_since(Instant::now());
+        assert_eq!(ttl > Duration::from_secs(60), code == 11001);
+    }
+}
+
+#[test]
+fn pr3_generation_and_time() {
+    let d = Dns::new(false, 0);
+    let ip = "192.0.2.1".parse().unwrap();
+    d.observe(10, 1, 3, "a", &[ip]);
+    assert!(d.evidence(ip, 10, 1, 2).is_none());
+    assert_eq!(d.evidence(ip, 10, 1, 4).unwrap().1, DomainSource::DnsClient);
+    assert_eq!(d.evidence(ip, 10, 4, 5).unwrap().1, DomainSource::IpHint);
 }

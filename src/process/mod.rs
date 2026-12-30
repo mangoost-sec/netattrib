@@ -25,7 +25,7 @@ pub mod signature;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::filter::Filter;
@@ -129,7 +129,7 @@ pub struct ProcessTable {
     // Reverse tree edges for non-direct matches. Weak references don't pin history.
     children: HashMap<u32, Vec<Weak<Process>>>,
     filter: Filter,
-    enrich: Sender<Arc<Process>>,
+    enrich: SyncSender<Weak<Process>>,
 }
 
 fn file_name(path: &str) -> &str {
@@ -137,7 +137,7 @@ fn file_name(path: &str) -> &str {
 }
 
 impl ProcessTable {
-    pub fn new(filter: Filter, enrich: Sender<Arc<Process>>) -> Self {
+    pub fn new(filter: Filter, enrich: SyncSender<Weak<Process>>) -> Self {
         ProcessTable {
             by_pid: HashMap::with_capacity(1024),
             children: HashMap::new(),
@@ -252,7 +252,7 @@ impl ProcessTable {
         let pos = gens.partition_point(|g| g.create_time <= p.create_time);
         gens.insert(pos, p.clone());
         if included {
-            let _ = self.enrich.send(p.clone());
+            enrich::submit(&self.enrich, &p);
         }
         if dependent {
             self.children
@@ -297,7 +297,7 @@ impl ProcessTable {
                 let included = self.parent_included(child.ppid, child.pid, child.create_time);
                 if child.included.swap(included, Ordering::Relaxed) != included {
                     if included {
-                        let _ = self.enrich.send(child.clone());
+                        enrich::submit(&self.enrich, &child);
                     }
                     work.push(child);
                 }
@@ -533,8 +533,19 @@ fn seed_from_snapshot(e: &SnapEntry) -> Seed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::sync_channel;
 
+    #[test]
+    fn pr3_stalled_enrichment_does_not_retain_generations() {
+        let (tx, _rx) = sync_channel(32);
+        let mut t = ProcessTable::new(Filter::default(), tx);
+        let p = t.insert(seed(100, 1, "gone.exe"));
+        p.mark_exited(2);
+        let weak = Arc::downgrade(&p);
+        drop(p);
+        t.gc(200 * TICKS_PER_SEC);
+        assert!(weak.upgrade().is_none());
+    }
     pub(super) mod source {
         use super::*;
         use std::cell::{Cell, RefCell};
@@ -588,7 +599,7 @@ mod tests {
             source::HANDLE.set(handle);
             source::PID_CALLS.set(0);
             let f = Filter::new(&[], &[r"C:\other\B.exe".into()], &[], false);
-            let mut t = ProcessTable::new(f, channel().0);
+            let mut t = ProcessTable::new(f, sync_channel(32).0);
             let p = t.insert(seed_from_snapshot(&entry(expected)));
             assert_eq!(source::PID_CALLS.get(), 0);
             assert_eq!(
@@ -609,7 +620,7 @@ mod tests {
         let ts = 4 * TICKS_PER_SEC;
         for handle in [true, false] {
             for (ct, exit) in [(ts + 1, None), (ts - 1, Some(ts)), (ts, None)] {
-                let mut t = ProcessTable::new(Filter::default(), channel().0);
+                let mut t = ProcessTable::new(Filter::default(), sync_channel(32).0);
                 source::HANDLE.set(handle.then_some(Some(ct)));
                 source::SNAP.set(vec![entry(ct)]);
                 if let Some(end) = exit {
@@ -639,7 +650,7 @@ mod tests {
 
     #[test]
     fn pid_reuse_is_resolved_by_generation() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(32);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let s = TICKS_PER_SEC;
         t.insert(seed(4512, 10 * s, "winword.exe"));
@@ -657,7 +668,7 @@ mod tests {
 
     #[test]
     fn new_generation_retires_old_one() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(32);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let a = t.insert(seed(100, 1, "a.exe"));
         let b = t.insert(seed(100, 50, "b.exe"));
@@ -667,7 +678,7 @@ mod tests {
 
     #[test]
     fn late_real_start_supersedes_placeholder_even_on_timestamp_collision() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(32);
         let s = TICKS_PER_SEC;
         for created in [s, 2 * s - 1] {
             let mut t = ProcessTable::new(Filter::default(), tx.clone());
@@ -686,7 +697,7 @@ mod tests {
 
     #[test]
     fn late_older_start_is_retired_by_the_known_successor() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(32);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let s = TICKS_PER_SEC;
         let newer = t.insert(seed(100, 5 * s, "new.exe"));
@@ -698,7 +709,7 @@ mod tests {
 
     #[test]
     fn tree_inheritance_respects_parent_age() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(32);
         let f = Filter::new(&["winword.exe".into()], &[], &[], true);
         let mut t = ProcessTable::new(f, tx);
         let parent = t.insert(seed(10, 100, "winword.exe"));
@@ -715,7 +726,7 @@ mod tests {
     #[test]
     fn gc_keeps_referenced_generations() {
         // No enrichment consumer: queued Arcs would otherwise count as references.
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(32);
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let held = t.insert(seed(1, 1, "a.exe"));

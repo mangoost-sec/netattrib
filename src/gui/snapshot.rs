@@ -195,7 +195,7 @@ fn current_user_sid() -> Option<String> {
 #[derive(Default)]
 pub struct Stats {
     pub events_per_sec: u64,
-    pub etw_lost: u64,
+    pub etw_lost: crate::Loss,
     pub dropped: u64,
     pub procs_alive: usize,
     pub uptime: u64,
@@ -378,6 +378,7 @@ fn build(
     let mut conns = Vec::with_capacity(live.live.len() + closed.len());
     for c in live.live {
         let mut row = tree.conn(enr, c.proc, c.key);
+        row.domain = enr.dns.domain(c.key.remote.ip(), &c.passive);
         row.tcp_state = c.state.label();
         row.dir = c.dir;
         (row.tx, row.rx, row.last_activity) = (c.tx, c.rx, c.last_activity);
@@ -387,6 +388,7 @@ fn build(
     }
     for (t, r) in closed {
         let mut row = tree.conn(enr, r.proc.clone(), r.key);
+        row.domain = enr.dns.domain(r.key.remote.ip(), &r.passive);
         row.tcp_state = r.state.label();
         row.dir = r.direction;
         (row.tx, row.rx, row.last_activity) = (r.bytes_sent, r.bytes_recv, r.ts);
@@ -410,7 +412,7 @@ fn build(
         index,
         stats: Stats {
             events_per_sec,
-            etw_lost: c.etw_lost.load(Ordering::Relaxed),
+            etw_lost: *c.loss.lock().unwrap(),
             dropped: c.dropped.load(Ordering::Relaxed),
             procs_alive: live.procs_alive,
             uptime: now.saturating_sub(engine.started),
@@ -501,10 +503,6 @@ impl TreeBuilder {
     /// A row owned by `proc` with the per-sample fields (state, bytes, ...) left zeroed.
     pub(super) fn conn(&mut self, enr: &Enricher, proc: Arc<Process>, key: FlowKey) -> Conn {
         let node = self.add(proc.clone(), enr);
-        let remote_ip = key.remote.ip();
-        let domain = (!remote_ip.is_unspecified())
-            .then(|| enr.dns.lookup(remote_ip, proc.pid))
-            .flatten();
         Conn {
             attribution: proc.attribution,
             proc,
@@ -512,7 +510,7 @@ impl TreeBuilder {
             key,
             local: fmt_endpoint(&key.local),
             remote: fmt_endpoint(&key.remote),
-            domain,
+            domain: None,
             state: "",
             tcp_state: "",
             dir: Direction::Unknown,
@@ -635,7 +633,7 @@ mod tests {
 
     #[test]
     fn tree_respects_pid_reuse_and_creation_order() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let enr = Enricher {
@@ -677,7 +675,7 @@ mod tests {
 
     #[test]
     fn retained_parent_must_have_lived_when_child_started() {
-        let (tx, _) = std::sync::mpsc::channel();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let enr = Enricher {
             dns: Dns::new(false, 0),
@@ -701,11 +699,13 @@ mod tests {
     #[test]
     fn closed_history_window_cap_and_clear() {
         use crate::model::{ConnState, Source};
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let p = proc(&mut t, 7, 1, 1, "curl.exe");
         let close = |port: u16| Record {
+            enqueued: std::time::Instant::now(),
+            passive: None,
             ts: 0,
             kind: EventKind::Close,
             proc: p.clone(),
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn loopback_ends_are_paired_with_their_processes() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let enr = Enricher {

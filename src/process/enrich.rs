@@ -8,10 +8,11 @@
 //! the GUI when they next read them.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::hash::Sha256Provider;
 use super::query::{self, UserInfo};
@@ -20,10 +21,23 @@ use super::Process;
 
 const SYSTEM_SID: &str = "S-1-5-18";
 
+pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+fn unavailable(p: &Process) {
+    SKIPPED.fetch_add(1, Ordering::Relaxed);
+    let _ = p.signature.set(None);
+    let _ = p.sha256.set(None);
+}
+pub(super) fn submit(tx: &SyncSender<Weak<Process>>, p: &Arc<Process>) {
+    if tx.try_send(Arc::downgrade(p)).is_err() {
+        let _ = p.user.set(None);
+        unavailable(p);
+    }
+}
+
 /// `hash`: SHA-256 of every image (`--hash`). `verify`: Authenticode status (the GUI).
-pub fn spawn(rx: Receiver<Arc<Process>>, hash: bool, verify: bool) -> JoinHandle<()> {
+pub fn spawn(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) -> JoinHandle<()> {
     let files = (hash || verify).then(|| {
-        let (tx, files_rx) = channel();
+        let (tx, files_rx) = sync_channel(1024);
         std::thread::Builder::new()
             .name("enrich-files".into())
             .spawn(move || run_files(files_rx, hash, verify))
@@ -36,34 +50,75 @@ pub fn spawn(rx: Receiver<Arc<Process>>, hash: bool, verify: bool) -> JoinHandle
         .expect("spawn enrich thread")
 }
 
-fn run(rx: Receiver<Arc<Process>>, files: Option<Sender<Arc<Process>>>) {
-    let mut accounts: HashMap<String, Option<String>> = HashMap::new();
-    while let Ok(p) = rx.recv() {
+fn run(rx: Receiver<Weak<Process>>, files: Option<SyncSender<Weak<Process>>>) {
+    let mut accounts: query::Accounts = HashMap::new();
+    while let Ok(job) = rx.recv() {
+        let Some(p) = job.upgrade() else {
+            continue;
+        };
         let user = resolve_user(&p, &mut accounts);
         let _ = p.user.set(user);
         if let Some(tx) = &files {
-            let _ = tx.send(p);
+            if tx.try_send(job).is_err() {
+                unavailable(&p);
+            }
         }
     }
 }
 
 /// Per image path (lower-cased): the file's `(len, mtime)` when the result was computed, so a
 /// binary replaced in place (an update) is checked again.
-type FileCache<T> = HashMap<String, (u64, SystemTime, T)>;
+type FileCache<T> = HashMap<String, (u64, SystemTime, Instant, T)>;
 
-fn run_files(rx: Receiver<Arc<Process>>, hash: bool, verify: bool) {
+fn run_files(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
     let provider = if hash { Sha256Provider::open() } else { None };
     let mut hashes: FileCache<Option<String>> = HashMap::new();
     let mut signatures: FileCache<Option<Verification>> = HashMap::new();
-    while let Ok(p) = rx.recv() {
-        // Signatures first: the GUI flags unsigned processes as soon as they are known.
-        if verify {
-            let sig = cached(&p, &mut signatures, |path| Some(signature::verify(path)));
-            let _ = p.signature.set(sig);
+    while let Ok(first) = rx.recv() {
+        // Coalesce a bounded burst. Only weak references wait behind a slow file.
+        let mut batch: HashMap<String, Vec<Weak<Process>>> = HashMap::new();
+        for job in std::iter::once(first).chain(rx.try_iter().take(1023)) {
+            if let Some(p) = job.upgrade() {
+                batch.entry(p.path.clone()).or_default().push(job);
+            }
         }
-        if let Some(prov) = &provider {
-            let digest = cached(&p, &mut hashes, |path| prov.hash_file(path).ok());
-            let _ = p.sha256.set(digest);
+        for jobs in batch.into_values() {
+            let Some(p) = jobs.iter().find_map(Weak::upgrade) else {
+                continue;
+            };
+            if verify {
+                let sig = cached(&p, &mut signatures, |path| Some(signature::verify(path)));
+                for target in jobs.iter().filter_map(Weak::upgrade) {
+                    let _ = target.signature.set(sig.clone());
+                }
+            }
+            if hash {
+                let digest = provider
+                    .as_ref()
+                    .and_then(|prov| cached(&p, &mut hashes, |path| prov.hash_file(path).ok()));
+                for target in jobs.iter().filter_map(Weak::upgrade) {
+                    let _ = target.sha256.set(digest.clone());
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn trim_cache<T>(cache: &mut HashMap<String, T>, deadline: impl Fn(&T) -> Instant) {
+    const MAX: usize = 4096;
+    if cache.len() < MAX {
+        return;
+    }
+    let now = Instant::now();
+    cache.retain(|_, v| deadline(v) > now);
+    if cache.len() >= MAX {
+        let mut items: Vec<_> = cache
+            .iter()
+            .map(|(k, v)| (deadline(v), k.clone()))
+            .collect();
+        items.sort_unstable();
+        for (_, k) in items.into_iter().take(MAX / 4) {
+            cache.remove(&k);
         }
     }
 }
@@ -78,17 +133,26 @@ fn cached<T: Clone>(
     }
     let meta = std::fs::metadata(&p.path).ok()?;
     let (len, mtime) = (meta.len(), meta.modified().ok()?);
-    if let Some((l, m, v)) = cache.get(&p.key) {
-        if *l == len && *m == mtime {
+    if let Some((l, m, until, v)) = cache.get(&p.key) {
+        if *l == len && *m == mtime && *until > Instant::now() {
             return v.clone();
         }
     }
     let v = compute(&p.path);
-    cache.insert(p.key.clone(), (len, mtime, v.clone()));
+    trim_cache(cache, |v| v.2);
+    cache.insert(
+        p.key.clone(),
+        (
+            len,
+            mtime,
+            Instant::now() + Duration::from_secs(900),
+            v.clone(),
+        ),
+    );
     v
 }
 
-fn resolve_user(p: &Process, accounts: &mut HashMap<String, Option<String>>) -> Option<UserInfo> {
+fn resolve_user(p: &Process, accounts: &mut query::Accounts) -> Option<UserInfo> {
     if p.pid == 0 || p.pid == 4 {
         return Some(UserInfo {
             sid: SYSTEM_SID.into(),
@@ -109,7 +173,7 @@ fn resolve_user(p: &Process, accounts: &mut HashMap<String, Option<String>>) -> 
 #[test]
 fn pr2b_no_cwd_image_enrichment() {
     use super::{ProcessTable, Seed};
-    let mut t = ProcessTable::new(Default::default(), channel().0);
+    let mut t = ProcessTable::new(Default::default(), sync_channel(1024).0);
     let p = t.insert(Seed {
         pid: 42,
         ppid: 0,
@@ -121,4 +185,18 @@ fn pr2b_no_cwd_image_enrichment() {
         exit_time: None,
     });
     assert_eq!(cached(&p, &mut HashMap::new(), |_| Some(1)), None);
+}
+
+#[test]
+fn pr3_cache_capacity_and_age() {
+    let mut c: HashMap<_, _> = (0..4096)
+        .map(|i| (i.to_string(), Instant::now() + Duration::from_secs(60)))
+        .collect();
+    trim_cache(&mut c, |d| *d);
+    assert!(c.len() < 4096);
+    for i in 0..4096 {
+        c.insert(i.to_string(), Instant::now());
+    }
+    trim_cache(&mut c, |d| *d);
+    assert!(c.is_empty());
 }

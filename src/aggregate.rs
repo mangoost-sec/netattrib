@@ -3,7 +3,7 @@
 //! Merges three asynchronous inputs into one consistent flow table:
 //! ETW network/process/DNS events (consumer thread), IP Helper polls (poller thread) and
 //! housekeeping ticks. All mutation happens under one short-held mutex; records are built
-//! into a local outbox and handed to the output channel *after* the lock is released, with
+//! into a local outbox and enqueued in commit order under the same lock, with
 //! `try_send` so a slow sink can never stall kernel event delivery (drops are counted).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::capture::etw::{NetEvent, NetOp};
 use crate::capture::iphlp::{TcpRow, UdpRow};
-use crate::dns::Dns;
+use crate::dns::{Dns, Evidence};
 use crate::model::*;
 use crate::process::query::SnapEntry;
 use crate::process::{Process, ProcessTable, Seed};
@@ -26,6 +26,7 @@ const PENDING_WAIT: u64 = 1500 * TICKS_PER_MS;
 const MAX_PENDING: usize = 50_000;
 const MAX_PENDING_DNS: usize = 1024;
 /// Suppress resurrection of a closed flow by late table rows / late ETW data events.
+const MAX_TOMBSTONES: usize = 65_536;
 const TOMBSTONE_TTL: u64 = 240 * TICKS_PER_SEC;
 const TOMBSTONE_POLL_GUARD: u64 = 5 * TICKS_PER_SEC;
 /// ETW mode: how long a socket first seen by a table poll waits for an ETW event before it is
@@ -59,7 +60,7 @@ pub struct Counters {
     pub unattributed: AtomicU64,
     pub deferred: AtomicU64,
     pub polls: AtomicU64,
-    pub etw_lost: AtomicU64,
+    pub loss: Mutex<crate::Loss>,
     pub snapshot_failures: AtomicU64,
     pub rejected_descriptors: AtomicU64,
     pub short_network_records: AtomicU64,
@@ -70,6 +71,8 @@ pub struct Counters {
 }
 
 struct Flow {
+    passive: Option<Evidence>,
+    state_at: FileTime,
     proc: Arc<Process>,
     exe: Option<usize>,
     state: ConnState,
@@ -97,6 +100,7 @@ impl Flow {
 
 #[derive(Default, Clone)]
 pub struct RemoteStat {
+    pub passive: Option<Evidence>,
     pub conns: u32,
     pub tx: u64,
     pub rx: u64,
@@ -104,7 +108,18 @@ pub struct RemoteStat {
     pub last_port: u16,
 }
 
+impl RemoteStat {
+    fn observe(&mut self, ts: FileTime, port: u16, passive: &Option<Evidence>) {
+        if ts >= self.last {
+            self.last = ts;
+            self.last_port = port;
+            self.passive = passive.clone();
+        }
+    }
+}
+
 pub struct ExeStats {
+    mutation: u64,
     pub name: String,
     pub path: String,
     pub sample: Arc<Process>,
@@ -177,8 +192,19 @@ struct PendingDns {
     answer: DnsAnswer,
 }
 
+const MAX_EARLY_DNS: usize = 4096;
+const EARLY_DNS_TTL: u64 = 300 * TICKS_PER_SEC;
+struct EarlyDns {
+    key: String,
+    ts: FileTime,
+    name: String,
+}
+
 pub struct State {
+    early_dns: VecDeque<EarlyDns>,
+    mutation: u64,
     pub procs: ProcessTable,
+    scoped_flows: usize,
     flows: HashMap<FlowKey, Flow>,
     tombstones: HashMap<FlowKey, FileTime>,
     exes: Vec<ExeStats>,
@@ -194,6 +220,8 @@ pub struct State {
 }
 
 pub struct Engine {
+    #[cfg(test)]
+    published_locked: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     cfg: EngineConfig,
     out: Option<SyncSender<Record>>,
@@ -220,8 +248,13 @@ impl Engine {
     ) -> Self {
         let now = crate::util::now();
         Engine {
+            #[cfg(test)]
+            published_locked: Default::default(),
             state: Mutex::new(State {
+                early_dns: VecDeque::new(),
+                mutation: 0,
                 procs,
+                scoped_flows: 0,
                 flows: HashMap::with_capacity(4096),
                 tombstones: HashMap::new(),
                 exes: Vec::new(),
@@ -244,8 +277,12 @@ impl Engine {
     }
 
     fn flush(&self, outbox: Outbox) {
+        #[cfg(test)]
+        self.published_locked
+            .store(self.state.try_lock().is_err(), Ordering::Relaxed);
         let Some(tx) = &self.out else { return };
-        for r in outbox {
+        for mut r in outbox {
+            r.enqueued = std::time::Instant::now();
             match tx.try_send(r) {
                 Ok(()) => self.counters.accepted.fetch_add(1, Ordering::Relaxed),
                 Err(_) => self.counters.dropped.fetch_add(1, Ordering::Relaxed),
@@ -258,8 +295,10 @@ impl Engine {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut st, &self.cfg, &self.dns, &mut outbox);
+            // Only try_send here. Receivers never hold a channel lock while
+            // entering the engine or performing sink I/O.
+            self.flush(outbox);
         }
-        self.flush(outbox);
     }
 
     pub fn on_net(&self, ev: NetEvent) {
@@ -394,14 +433,20 @@ impl Engine {
         });
     }
 
-    /// Emits a `close` (reason `shutdown`) for every open flow so exported byte counters are final.
-    pub fn shutdown(&self, now: FileTime) {
+    fn force_pending(&self) {
         self.with_state(|st, cfg, dns, out| {
-            let keys: Vec<FlowKey> = st.pending.keys().copied().collect();
+            st.retry_dns(Some(FileTime::MAX), cfg, dns, &self.counters, out);
+            let keys: Vec<_> = st.pending.keys().copied().collect();
             for k in keys {
                 st.resolve_pending(k, Some(FileTime::MAX), cfg, dns, out);
             }
-            st.retry_dns(Some(FileTime::MAX), cfg, dns, &self.counters, out);
+        });
+    }
+
+    /// Emits a `close` (reason `shutdown`) for every open flow so exported byte counters are final.
+    pub fn shutdown(&self, now: FileTime) {
+        self.force_pending();
+        self.with_state(|st, _, _, out| {
             let keys: Vec<FlowKey> = st.flows.keys().copied().collect();
             for k in keys {
                 st.close(k, now, CloseReason::Shutdown, out);
@@ -409,9 +454,17 @@ impl Engine {
         });
     }
 
+    pub fn final_snapshot(&self, opts: &SnapshotOpts) -> TopSnapshot {
+        self.force_pending();
+        self.snapshot(opts)
+    }
     pub fn snapshot(&self, opts: &SnapshotOpts) -> TopSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.snapshot(opts)
+    }
+
+    pub fn dns_stats(&self) -> Arc<Dns> {
+        self.dns.clone()
     }
 
     /// Process instances and current bindings, sampled together for the GUI.
@@ -452,6 +505,7 @@ impl State {
         }
         let i = self.exes.len();
         self.exes.push(ExeStats {
+            mutation: 0,
             name: p.name.clone(),
             path: p.path.clone(),
             sample: p.clone(),
@@ -469,7 +523,25 @@ impl State {
             last_seen: ts,
         });
         self.exe_index.insert(p.key.clone(), i);
+        let e = &mut self.exes[i];
+        self.early_dns.retain(|d| {
+            if ts.saturating_sub(d.ts) > EARLY_DNS_TTL {
+                return false;
+            }
+            if d.key != p.key {
+                return true;
+            }
+            e.add_dns(&d.name, d.ts);
+            false
+        });
         i
+    }
+
+    fn changed(&mut self, i: usize) -> &mut ExeStats {
+        self.mutation += 1;
+        let e = &mut self.exes[i];
+        e.mutation = self.mutation;
+        e
     }
 
     /// Return the completion only if it still needs process evidence. Even the
@@ -491,18 +563,27 @@ impl State {
             return None;
         }
         let PendingDns { pid, ts, answer } = ev;
-        if !dns.observe_answer(pid, &answer.query, &answer.addrs) {
+        if !dns.observe(pid, p.create_time, ts, &answer.query, &answer.addrs) {
             return None;
         }
-        let i = self.exe_for(&p, ts);
-        let e = &mut self.exes[i];
-        if e.dns_names.len() < MAX_DNS_NAMES_PER_EXE || e.dns_names.contains_key(&answer.query) {
-            *e.dns_names.entry(answer.query.clone()).or_insert(0) += 1;
+        if let Some(&i) = self.exe_index.get(&p.key) {
+            self.changed(i).add_dns(&answer.query, ts);
+        } else {
+            if self.early_dns.len() >= MAX_EARLY_DNS {
+                self.early_dns.pop_front();
+            }
+            self.early_dns.push_back(EarlyDns {
+                key: p.key.clone(),
+                name: answer.query.clone(),
+                ts,
+            });
         }
         if cfg.dns_events {
             let first = answer.addrs.first().copied();
             let v4 = first.is_none_or(|a| a.is_ipv4());
             out.push(Record {
+                enqueued: std::time::Instant::now(),
+                passive: None,
                 ts,
                 kind: EventKind::Dns,
                 attribution: p.attribution,
@@ -556,7 +637,25 @@ impl State {
         }
     }
 
-    fn net(&mut self, ev: NetEvent, cfg: &EngineConfig, dns: &Dns, c: &Counters, out: &mut Outbox) {
+    fn net(
+        &mut self,
+        mut ev: NetEvent,
+        cfg: &EngineConfig,
+        dns: &Dns,
+        c: &Counters,
+        out: &mut Outbox,
+    ) {
+        // Network ETW has no scope fields. Resolve only a unique scoped tuple.
+        if ev.key.local.is_ipv6() && self.scoped_flows != 0 {
+            let mut candidates = self.flows.keys().filter(|k| unscoped(**k) == ev.key);
+            if let Some(&key) = candidates.next() {
+                if candidates.next().is_some() {
+                    c.unattributed.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                ev.key = key;
+            }
+        }
         if let Some(events) = self.pending.get_mut(&ev.key) {
             events.push(ev);
             self.pending_events += 1;
@@ -597,6 +696,13 @@ impl State {
         dns: &Dns,
         out: &mut Outbox,
     ) -> NetOutcome {
+        if self
+            .tombstones
+            .get(&ev.key)
+            .is_some_and(|&closed| ev.ts <= closed)
+        {
+            return NetOutcome::Applied;
+        }
         let owner = (ev.pid != 0)
             .then(|| self.procs.lookup(ev.pid, ev.ts))
             .flatten();
@@ -639,6 +745,7 @@ impl State {
                 self.close(ev.key, ev.ts, CloseReason::Disconnect, out);
                 return NetOutcome::Applied;
             }
+            let passive = f.passive.clone();
             let exe = f.exe;
             let old = f.state;
             apply_op(f, &ev);
@@ -650,7 +757,7 @@ impl State {
                 f.source,
             );
             if let Some(i) = exe {
-                account_bytes(&mut self.exes[i], &ev);
+                account_bytes(self.changed(i), &ev, &passive);
             }
             if !announced && source == Source::Etw {
                 // Confirmed by ETW: announce now, with the ETW start time and direction.
@@ -668,9 +775,6 @@ impl State {
                 if self.tombstones.contains_key(&ev.key) =>
             {
                 return NetOutcome::Applied
-            }
-            NetOp::Connect | NetOp::Accept | NetOp::Reconnect => {
-                self.tombstones.remove(&ev.key);
             }
             _ => {}
         }
@@ -734,7 +838,8 @@ impl State {
             apply_op(f, &ev);
             f.state = state;
             if let Some(i) = f.exe {
-                account_bytes(&mut self.exes[i], &ev);
+                let passive = f.passive.clone();
+                account_bytes(self.changed(i), &ev, &passive);
             }
         }
     }
@@ -767,8 +872,10 @@ impl State {
         } else {
             None
         };
+        let passive =
+            exe.and_then(|_| dns.evidence(key.remote.ip(), proc.pid, proc.create_time, ts));
         if let Some(i) = exe {
-            let e = &mut self.exes[i];
+            let e = self.changed(i);
             e.total += 1;
             e.active += 1;
             match key.proto {
@@ -778,19 +885,20 @@ impl State {
             if e.pids.len() < 256 {
                 e.pids.insert(proc.pid);
             }
-            e.last_seen = ts;
+            e.observe(ts);
             let ip = key.remote.ip();
             if e.remotes.len() < MAX_REMOTES_PER_EXE || e.remotes.contains_key(&ip) {
                 let r = e.remotes.entry(ip).or_default();
                 r.conns += 1;
-                r.last = ts;
-                r.last_port = key.remote.port();
+                r.observe(ts, key.remote.port(), &passive);
             } else {
                 e.remotes_overflow += 1;
             }
             dns.prefetch(ip);
         }
         let flow = Flow {
+            state_at: ts,
+            passive,
             proc,
             exe,
             state,
@@ -809,6 +917,7 @@ impl State {
         if exe.is_some() && announce_by.is_none() {
             out.push(record(EventKind::Open, ts, key, &flow, state, dir, None));
         }
+        self.scoped_flows += usize::from(unscoped(key) != key);
         self.flows.insert(key, flow);
     }
 
@@ -836,13 +945,19 @@ impl State {
         let Some(f) = self.flows.remove(&key) else {
             return;
         };
-        if key.proto == Proto::Tcp {
+        self.scoped_flows -= usize::from(unscoped(key) != key);
+        if key.proto == Proto::Tcp && reason != CloseReason::Shutdown {
+            if self.tombstones.len() >= MAX_TOMBSTONES {
+                let mut times: Vec<_> = self.tombstones.values().copied().collect();
+                let cutoff = *times.select_nth_unstable(MAX_TOMBSTONES / 4).1;
+                self.tombstones.retain(|_, t| *t > cutoff);
+            }
             self.tombstones.insert(key, ts);
         }
         if let Some(i) = f.exe {
-            let e = &mut self.exes[i];
+            let e = self.changed(i);
             e.active = e.active.saturating_sub(1);
-            e.last_seen = e.last_seen.max(ts);
+            e.observe(ts);
             out.push(record(
                 EventKind::Close,
                 ts,
@@ -856,9 +971,13 @@ impl State {
     }
 
     fn replace_flow(&mut self, key: FlowKey, ts: FileTime, out: &mut Outbox) {
+        // An inferred owner replacement is not evidence of a real disconnect.
+        let previous = self.tombstones.remove(&key);
         self.close(key, ts, CloseReason::Gone, out);
-        // The successor is already observed; this isn't a teardown echo.
         self.tombstones.remove(&key);
+        if let Some(t) = previous {
+            self.tombstones.insert(key, t);
+        }
     }
 
     fn poll(&mut self, sample: PollSample<'_>, cfg: &EngineConfig, dns: &Dns, out: &mut Outbox) {
@@ -922,8 +1041,14 @@ impl State {
             }
             if let Some(f) = self.flows.get_mut(&key) {
                 f.poll_gen = gen;
-                f.last_poll_at = t1;
-                f.missing_since = None;
+                f.last_poll_at = f.last_poll_at.max(t1);
+                if f.missing_since.is_some_and(|m| t1 >= m) {
+                    f.missing_since = None;
+                }
+                if t1 < f.state_at {
+                    continue;
+                }
+                f.state_at = t1;
                 if f.state != r.state {
                     f.state = r.state;
                     if f.exe.is_some() && cfg.states && f.announce_by.is_none() {
@@ -1093,6 +1218,8 @@ impl State {
             let ts = self.flows[&k].last_activity;
             self.close(k, ts, CloseReason::Idle, out);
         }
+        self.early_dns
+            .retain(|d| now.saturating_sub(d.ts) <= EARLY_DNS_TTL);
         if now.saturating_sub(self.last_gc) > 10 * TICKS_PER_SEC {
             self.last_gc = now;
             self.tombstones
@@ -1100,6 +1227,15 @@ impl State {
             self.procs.gc(now);
         }
     }
+}
+
+fn unscoped(mut key: FlowKey) -> FlowKey {
+    for addr in [&mut key.local, &mut key.remote] {
+        if let SocketAddr::V6(v) = addr {
+            v.set_scope_id(0);
+        }
+    }
+    key
 }
 
 fn tcp_can_reopen(state: ConnState) -> bool {
@@ -1135,6 +1271,15 @@ fn promote(f: &mut Flow, ev: &NetEvent) {
 }
 
 fn apply_op(f: &mut Flow, ev: &NetEvent) {
+    if f.missing_since.is_some_and(|m| ev.ts > m) {
+        f.missing_since = None;
+    }
+    if matches!(ev.op, NetOp::Connect | NetOp::Accept | NetOp::Reconnect) {
+        if ev.ts < f.state_at {
+            return;
+        }
+        f.state_at = ev.ts;
+    }
     match ev.op {
         NetOp::Send => f.tx += ev.size as u64,
         NetOp::Recv => f.rx += ev.size as u64,
@@ -1157,7 +1302,20 @@ fn apply_op(f: &mut Flow, ev: &NetEvent) {
     f.last_activity = f.last_activity.max(ev.ts);
 }
 
-fn account_bytes(e: &mut ExeStats, ev: &NetEvent) {
+impl ExeStats {
+    fn observe(&mut self, ts: FileTime) {
+        self.first_seen = self.first_seen.min(ts);
+        self.last_seen = self.last_seen.max(ts);
+    }
+    fn add_dns(&mut self, query: &str, ts: FileTime) {
+        self.observe(ts);
+        if self.dns_names.len() < MAX_DNS_NAMES_PER_EXE || self.dns_names.contains_key(query) {
+            *self.dns_names.entry(query.to_owned()).or_default() += 1;
+        }
+    }
+}
+fn account_bytes(e: &mut ExeStats, ev: &NetEvent, passive: &Option<Evidence>) {
+    e.observe(ev.ts);
     let (tx, rx) = match ev.op {
         NetOp::Send => (ev.size as u64, 0),
         NetOp::Recv => (0, ev.size as u64),
@@ -1165,11 +1323,10 @@ fn account_bytes(e: &mut ExeStats, ev: &NetEvent) {
     };
     e.tx += tx;
     e.rx += rx;
-    e.last_seen = e.last_seen.max(ev.ts);
     if let Some(r) = e.remotes.get_mut(&ev.key.remote.ip()) {
         r.tx += tx;
         r.rx += rx;
-        r.last = r.last.max(ev.ts);
+        r.observe(ev.ts, ev.key.remote.port(), passive);
     }
 }
 
@@ -1183,6 +1340,8 @@ fn record(
     reason: Option<CloseReason>,
 ) -> Record {
     Record {
+        enqueued: std::time::Instant::now(),
+        passive: f.passive.clone(),
         ts,
         kind,
         proc: f.proc.clone(),
@@ -1209,6 +1368,8 @@ fn listener_record(
 ) -> Record {
     let local = canonical(local);
     Record {
+        enqueued: std::time::Instant::now(),
+        passive: None,
         ts,
         kind,
         proc: proc.clone(),
@@ -1257,8 +1418,8 @@ pub struct SnapshotOpts {
     pub remotes_per_row: usize,
     pub dns_per_row: usize,
     pub live_limit: usize,
-    /// Only rows whose `last_seen` is at or after this time (incremental export).
-    pub changed_since: FileTime,
+    /// Exclusive mutation cursor from the preceding full incremental snapshot.
+    pub changed_since: u64,
 }
 
 pub struct RemoteRow {
@@ -1293,6 +1454,7 @@ pub struct BindOwner {
 }
 
 pub struct LiveConn {
+    pub passive: Option<Evidence>,
     pub proc: Arc<Process>,
     pub key: FlowKey,
     pub state: ConnState,
@@ -1306,6 +1468,7 @@ pub struct LiveConn {
 }
 
 pub struct TopSnapshot {
+    pub mutation: u64,
     pub rows: Vec<TopRow>,
     pub total_rows: usize,
     pub live: Vec<LiveConn>,
@@ -1318,7 +1481,7 @@ pub struct TopSnapshot {
 impl State {
     fn snapshot(&self, o: &SnapshotOpts) -> TopSnapshot {
         let mut idx: Vec<usize> = (0..self.exes.len())
-            .filter(|&i| self.exes[i].last_seen >= o.changed_since && self.exes[i].total > 0)
+            .filter(|&i| self.exes[i].mutation > o.changed_since && self.exes[i].total > 0)
             .collect();
         let key = |i: &usize| {
             let e = &self.exes[*i];
@@ -1387,6 +1550,7 @@ impl State {
             .iter()
             .filter(|(_, f)| f.exe.is_some())
             .map(|(k, f)| LiveConn {
+                passive: f.passive.clone(),
                 proc: f.proc.clone(),
                 key: *k,
                 state: f.state,
@@ -1403,6 +1567,7 @@ impl State {
         live.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
         live.truncate(o.live_limit);
         TopSnapshot {
+            mutation: self.mutation,
             rows,
             total_rows,
             live,
@@ -1418,9 +1583,10 @@ impl State {
 mod tests {
     use super::*;
     use crate::filter::Filter;
-    use std::sync::mpsc::{channel, sync_channel, Receiver};
+    use std::sync::mpsc::{sync_channel, Receiver};
 
     mod pr2a;
+    mod pr3;
 
     impl Engine {
         fn poll_ok(&self, tcp: &[TcpRow], udp: &[UdpRow], t: u64) {
@@ -1435,8 +1601,7 @@ mod tests {
     }
 
     fn engine_with(filter: Filter, etw: bool) -> (Engine, Receiver<Record>) {
-        let (etx, _erx) = channel();
-        std::mem::forget(_erx);
+        let (etx, _erx) = sync_channel(16);
         let mut procs = ProcessTable::new(filter, etx);
         for (pid, name) in [(100u32, "winword.exe"), (200, "chrome.exe")] {
             procs.insert(Seed {

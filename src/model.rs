@@ -224,6 +224,8 @@ impl CloseReason {
 /// allocation-free; late-arriving enrichment (user, hash) is read at format time.
 #[derive(Clone)]
 pub struct Record {
+    pub enqueued: std::time::Instant,
+    pub passive: Option<crate::dns::Evidence>,
     pub ts: FileTime,
     pub kind: EventKind,
     pub proc: Arc<Process>,
@@ -268,7 +270,12 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
 }
 
 pub fn canonical(sa: SocketAddr) -> SocketAddr {
-    SocketAddr::new(canonical_ip(sa.ip()), sa.port())
+    match sa {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+            SocketAddr::new(canonical_ip(sa.ip()), sa.port())
+        }
+        _ => sa,
+    }
 }
 
 /// Addresses for which a PTR lookup is pointless.

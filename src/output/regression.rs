@@ -25,7 +25,7 @@ fn fixture() -> (Arc<Engine>, Receiver<Record>, Arc<Enricher>) {
         dns_events: false,
         etw: false,
     };
-    let table = ProcessTable::new(Default::default(), channel().0);
+    let table = ProcessTable::new(Default::default(), std::sync::mpsc::sync_channel(1).0);
     let engine = Arc::new(Engine::new(cfg, table, Some(tx), dns));
     engine.on_process_start(Seed {
         pid: 333,

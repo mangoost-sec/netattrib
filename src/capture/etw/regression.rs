@@ -108,7 +108,7 @@ fn ctx() -> Arc<Consumer> {
         dns_events: false,
         etw: true,
     };
-    let table = crate::ProcessTable::new(Default::default(), channel().0);
+    let table = crate::ProcessTable::new(Default::default(), std::sync::mpsc::sync_channel(1).0);
     Arc::new(Consumer {
         tcp_data: true,
         engine: Arc::new(Engine::new(cfg, table, None, dns)),

@@ -193,7 +193,7 @@ fn pr2a_cli_service_label_requires_instance_spanning_sample() {
         (11, None, None),
         (10, Some(12), Some("LaterSvc")),
     ] {
-        let mut table = ProcessTable::new(Default::default(), std::sync::mpsc::channel().0);
+        let mut table = ProcessTable::new(Default::default(), std::sync::mpsc::sync_channel(1).0);
         let p = table.insert(Seed {
             pid: 300,
             ppid: 0,

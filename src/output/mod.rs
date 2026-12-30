@@ -46,11 +46,15 @@ impl Enricher {
         if ip.is_unspecified() {
             return None;
         }
-        self.dns.lookup(ip, r.proc.pid).map(|(n, s)| (n, Some(s)))
+        self.dns.domain(ip, &r.passive).map(|(n, s)| (n, Some(s)))
     }
 
-    pub fn domain_for_ip(&self, ip: IpAddr, pid: u32) -> Option<Arc<str>> {
-        self.dns.lookup(ip, pid).map(|(n, _)| n)
+    pub fn domain_for_ip(
+        &self,
+        ip: IpAddr,
+        passive: &Option<crate::dns::Evidence>,
+    ) -> Option<Arc<str>> {
+        self.dns.domain(ip, passive).map(|(n, _)| n)
     }
 
     pub fn services(&self, p: &Process) -> Option<Arc<str>> {
@@ -298,10 +302,11 @@ pub fn json_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, 
         .iter()
         .map(|r| {
             let mut s = String::new();
-            let domain = e.domain_for_ip(r.ip, p.pid);
+            let domain = e.dns.domain(r.ip, &r.stat.passive);
             Obj::new(&mut s)
                 .str("ip", &r.ip.to_string())
-                .opt("domain", domain.as_deref())
+                .opt("domain", domain.as_ref().map(|d| &*d.0))
+                .opt("domain_source", domain.map(|d| d.1.label()))
                 .num("last_port", r.stat.last_port as u64)
                 .num("connections", r.stat.conns as u64)
                 .num("bytes_sent", r.stat.tx)
@@ -358,8 +363,9 @@ pub fn csv_aggregate(out: &mut String, kind: &str, ts: FileTime, row: &TopRow, e
         .iter()
         .map(|r| {
             let d = e
-                .domain_for_ip(r.ip, p.pid)
-                .map(|d| format!("{}|", d))
+                .dns
+                .domain(r.ip, &r.stat.passive)
+                .map(|(d, source)| format!("{}:{}|", source.label(), d))
                 .unwrap_or_default();
             format!("{}{}({})", d, r.ip, r.stat.conns)
         })
@@ -584,6 +590,7 @@ pub fn spawn_writer(
             // by `dns_wait` because every record's deadline is fixed on arrival.
             let mut held: VecDeque<(Instant, Record)> = VecDeque::new();
             let mut disconnected = false;
+            let mut bytes = 0;
             while !disconnected || !held.is_empty() {
                 if !disconnected {
                     let timeout = held
@@ -591,13 +598,23 @@ pub fn spawn_writer(
                         .map(|(d, _)| d.saturating_duration_since(Instant::now()))
                         .unwrap_or(Duration::from_millis(250))
                         .clamp(Duration::from_millis(5), Duration::from_millis(250));
+                    let mut push = |r: Record| {
+                        bytes += held_size(&r);
+                        held.push_back((r.enqueued + opts.dns_wait, r));
+                        hold_full(held.len(), bytes)
+                    };
                     match rx.recv_timeout(timeout) {
-                        Ok(r) => held.push_back((Instant::now() + opts.dns_wait, r)),
+                        Ok(r) => {
+                            if !push(r) {
+                                for r in rx.try_iter() {
+                                    if push(r) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => disconnected = true,
-                    }
-                    for r in rx.try_iter().take(4096) {
-                        held.push_back((Instant::now() + opts.dns_wait, r));
                     }
                 }
                 let mut wrote = false;
@@ -608,8 +625,12 @@ pub fn spawn_writer(
                         && enr.dns.in_flight(&r.key.remote.ip())
                         && enr.domain(r).is_none();
                     if waiting {
-                        break;
+                        if !hold_full(held.len(), bytes) {
+                            break;
+                        }
+                        enr.dns.stats.forced.fetch_add(1, Ordering::Relaxed);
                     }
+                    bytes -= held_size(r);
                     let (_, r) = held.pop_front().unwrap();
                     for (dest, sink) in &mut sinks {
                         dest.write(1, || sink.write(&r, &enr, &mut buf));
@@ -667,3 +688,24 @@ mod tests {
 
 #[cfg(test)]
 mod regression;
+
+// Charge referenced strings conservatively even when shared between records.
+fn held_size(r: &Record) -> usize {
+    std::mem::size_of::<Record>()
+        + r.proc.path.len()
+        + r.proc.name.len()
+        + r.proc.key.len()
+        + r.passive.as_ref().map_or(0, |p| p.0.len())
+        + r.dns
+            .as_ref()
+            .map_or(0, |d| d.query.len() + std::mem::size_of_val(&d.addrs[..]))
+}
+fn hold_full(records: usize, bytes: usize) -> bool {
+    records >= 1024 || bytes >= 4 * 1024 * 1024
+}
+#[test]
+fn pr3_hold_high_water() {
+    assert!(!hold_full(1, 100));
+    assert!(hold_full(1024, 100));
+    assert!(hold_full(1, 4 * 1024 * 1024));
+}

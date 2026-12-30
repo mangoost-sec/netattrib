@@ -28,7 +28,7 @@ pub struct Status {
     pub now: FileTime,
     pub started: FileTime,
     pub events_per_sec: u64,
-    pub lost: u64,
+    pub lost: crate::Loss,
     pub dropped: u64,
     pub filter: String,
     pub sort: SortKey,
@@ -64,7 +64,7 @@ pub fn destinations(row: &TopRow, e: &Enricher) -> String {
     let mut index: HashMap<String, usize> = HashMap::new();
     for r in &row.top_remotes {
         let label = e
-            .domain_for_ip(r.ip, row.sample.pid)
+            .domain_for_ip(r.ip, &r.stat.passive)
             .map(|d| d.to_string())
             .unwrap_or_else(|| r.ip.to_string());
         match index.get(&label) {
@@ -244,7 +244,7 @@ fn render_live(
     lines.push(pp.p("1;4", &pad(&header, w)));
     for c in snap.live.iter().take(rows - 2) {
         let dom = e
-            .domain_for_ip(c.key.remote.ip(), c.proc.pid)
+            .domain_for_ip(c.key.remote.ip(), &c.passive)
             .map(|d| d.to_string())
             .unwrap_or_default();
         let dom = if dom.chars().count() > domain && domain > 1 {
@@ -430,7 +430,7 @@ mod tests {
     }
 
     fn sample() -> (TopSnapshot, Enricher) {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let p = t.insert(Seed {
@@ -444,9 +444,17 @@ mod tests {
             exit_time: None,
         });
         let now = crate::util::now();
+        let dns = Dns::new(false, 0);
+        dns.observe_answer(4512, "ecs.office.com", &["52.109.8.21".parse().unwrap()]);
+        dns.observe_answer(
+            4512,
+            "login.microsoftonline.com",
+            &["13.107.42.14".parse().unwrap()],
+        );
         let remote = |ip: &str, conns| RemoteRow {
             ip: ip.parse().unwrap(),
             stat: RemoteStat {
+                passive: dns.lookup(ip.parse().unwrap(), 4512),
                 conns,
                 tx: 1000,
                 rx: 90_000,
@@ -477,6 +485,7 @@ mod tests {
             last_seen: now,
         };
         let conn = |remote: &str, state| LiveConn {
+            passive: None,
             proc: p.clone(),
             key: FlowKey {
                 proto: Proto::Tcp,
@@ -493,6 +502,7 @@ mod tests {
             attribution: Attribution::Exact,
         };
         let snap = TopSnapshot {
+            mutation: 0,
             rows: vec![row],
             total_rows: 1,
             live: vec![
@@ -504,13 +514,6 @@ mod tests {
             procs_alive: 213,
             pending: 0,
         };
-        let dns = Dns::new(false, 0);
-        dns.observe_answer(4512, "ecs.office.com", &["52.109.8.21".parse().unwrap()]);
-        dns.observe_answer(
-            4512,
-            "login.microsoftonline.com",
-            &["13.107.42.14".parse().unwrap()],
-        );
         (
             snap,
             Enricher {
@@ -527,7 +530,7 @@ mod tests {
             now,
             started: now - 723 * TICKS_PER_SEC,
             events_per_sec: 4500,
-            lost: 0,
+            lost: Default::default(),
             dropped: 0,
             filter: "exe=winword.exe".into(),
             sort: SortKey::Activity,

@@ -1017,19 +1017,14 @@ impl App {
                     "{} событий/с",
                     human_count(s.events_per_sec)
                 ));
-                let lost = RichText::new(tr!(
-                    lang,
-                    "{} lost",
-                    "Потеряно: {}",
-                    human_count(s.etw_lost)
-                ));
-                ui.label(if s.etw_lost > 0 {
+                let lost = RichText::new(tr!(lang, "{} lost", "Потеряно: {}", s.etw_lost));
+                ui.label(if s.etw_lost.counts.is_some_and(|(e, b)| e > 0 || b > 0) {
                     lost.color(lost_color)
                 } else {
                     lost
                 })
                 .on_hover_text(lang.text(
-                    "Events the kernel dropped before delivery",
+                    "Events and real-time buffers lost before delivery",
                     "События, отброшенные ядром до доставки",
                 ));
             }
@@ -1437,6 +1432,7 @@ impl App {
                                         DomainSource::DnsClient => {
                                             t("Resolved by this process (DNS-Client ETW)", "Разрешено этим процессом (DNS-Client ETW)")
                                         }
+                                        DomainSource::IpHint=>t("IP-only DNS hint; not verified for this process", "DNS-подсказка по IP, не подтверждена для этого процесса"),
                                         DomainSource::Ptr => t("Reverse DNS (PTR) lookup", "Обратный DNS-запрос (PTR)"),
                                     });
                                 }
@@ -2802,8 +2798,7 @@ mod tests {
         use crate::process::{ProcessTable, Seed};
         use snapshot::{finish_rows, TreeBuilder};
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        drop(rx);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let mut spawn = |pid, ppid, create_time, session_id, name: &str, sid: &str| {
             let p = t.insert(Seed {
@@ -2890,6 +2885,9 @@ mod tests {
                 tcp("10.0.0.2:50002", "20.1.1.1:443"),
             ),
         ];
+        for c in &mut conns {
+            c.domain = enr.dns.lookup(c.key.remote.ip(), c.proc.pid);
+        }
         for (c, tx) in conns.iter_mut().zip([10, 500, 1, 7, 7, 3, 3, 40]) {
             c.tx = tx;
         }
@@ -3311,8 +3309,7 @@ mod tests {
         use crate::model::Attribution;
         use crate::process::query::UserInfo;
         use crate::process::{ProcessTable, Seed};
-        let (tx, rx) = std::sync::mpsc::channel();
-        drop(rx);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut t = ProcessTable::new(Filter::default(), tx);
         let mut make = |pid: u32, session_id, sid: Option<Option<&str>>| {
             let p = t.insert(Seed {

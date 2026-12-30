@@ -109,13 +109,17 @@ impl IpHelper {
             GetExtendedTcpTable(p, s, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
         })?;
         out.extend(self.rows::<MIB_TCP6ROW_OWNER_PID>(size)?.map(|r| TcpRow {
-            local: canonical(SocketAddr::from((
+            local: canonical(SocketAddr::V6(std::net::SocketAddrV6::new(
                 Ipv6Addr::from(r.ucLocalAddr),
                 port(r.dwLocalPort),
+                0,
+                r.dwLocalScopeId,
             ))),
-            remote: canonical(SocketAddr::from((
+            remote: canonical(SocketAddr::V6(std::net::SocketAddrV6::new(
                 Ipv6Addr::from(r.ucRemoteAddr),
                 port(r.dwRemotePort),
+                0,
+                r.dwRemoteScopeId,
             ))),
             state: ConnState::from_mib(r.dwState),
             pid: r.dwOwningPid,
@@ -173,7 +177,12 @@ impl IpHelper {
         })?;
         out.extend(self.rows::<MIB_UDP6ROW_OWNER_PID>(size)?.map(|r| UdpRow {
             // Keep the table family for expiry, even for mapped IPv4 addresses.
-            local: SocketAddr::from((Ipv6Addr::from(r.ucLocalAddr), port(r.dwLocalPort))),
+            local: SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(r.ucLocalAddr),
+                port(r.dwLocalPort),
+                0,
+                r.dwLocalScopeId,
+            )),
             pid: r.dwOwningPid,
         }));
         Ok(())

@@ -29,7 +29,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -279,6 +279,9 @@ impl Capture {
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
+        self.stop_workers(None)
+    }
+    fn stop_workers(&mut self, engine: Option<&Engine>) -> Result<(), String> {
         console::request_stop();
         let mut result = Ok(());
         if let Some(poller) = self.poller.take() {
@@ -287,7 +290,11 @@ impl Capture {
                 .unwrap_or_else(|_| Err("poller panicked".into()));
         }
         if let Some(session) = self.session.take() {
-            if let Err(code) = session.stop() {
+            let stopped = session.stop();
+            if let Some(engine) = engine {
+                observe_loss(engine, stopped.ok().flatten());
+            }
+            if let Err(code) = stopped {
                 result = combine(
                     result,
                     Err(format!("ControlTrace STOP failed (error {code})")),
@@ -475,7 +482,7 @@ fn run(cli: Cli) -> Result<(), String> {
     // dropping loopback would hide the very process being watched.
     let include_loopback = cli.include_loopback || gui || !filter.is_empty();
 
-    let (enrich_tx, enrich_rx) = channel();
+    let (enrich_tx, enrich_rx) = sync_channel(4096);
     // The GUI flags unsigned processes, so it verifies every image's signature.
     // The enrichment worker exits with the engine sender; never wait for a long hash.
     let _enrich_join = process::enrich::spawn(enrich_rx, cli.hash, gui);
@@ -641,7 +648,7 @@ fn run(cli: Cli) -> Result<(), String> {
     };
 
     // ---- orderly shutdown -------------------------------------------------------------
-    let mut result = combine(result, capture.shutdown());
+    let mut result = combine(result, capture.stop_workers(Some(&engine)));
     let now = util::now();
     engine.tick(now);
 
@@ -653,7 +660,7 @@ fn run(cli: Cli) -> Result<(), String> {
         live_limit: 0,
         changed_since: 0,
     };
-    let final_snap = engine.snapshot(&summary_opts);
+    let final_snap = engine.final_snapshot(&summary_opts);
     engine.shutdown(now);
 
     // Save late output failures. No early return before dropping the engine,
@@ -706,7 +713,8 @@ fn finish_output(
 ) -> Result<(), String> {
     let c = &engine.counters;
     let events = c.etw_events.load(Ordering::Relaxed);
-    let lost = c.etw_lost.load(Ordering::Relaxed);
+    let lost = *c.loss.lock().unwrap();
+    let dns = engine.dns_stats();
     let dropped = c.dropped.load(Ordering::Relaxed);
     let accepted = c.accepted.load(Ordering::Relaxed);
     let unattributed = c.unattributed.load(Ordering::Relaxed);
@@ -730,6 +738,17 @@ fn finish_output(
     }
     if let Some(writer) = writer {
         result = combine(result, writer.join(accepted.saturating_add(dropped)));
+    }
+    for (label, counter) in [
+        ("PTR wait high-water releases", &dns.stats.forced),
+        ("PTR failures", &dns.stats.ptr_errors),
+        ("negative PTR responses", &dns.stats.ptr_negative),
+        ("skipped enrichment jobs", &process::enrich::SKIPPED),
+    ] {
+        let n = counter.load(Ordering::Relaxed);
+        if n != 0 {
+            note(format!("{label}: {n}"));
+        }
     }
     result?;
     note(format!("done: {events} ETW events, {lost} lost in kernel, {accepted} accepted into output queue, {dropped} dropped, {unattributed} unattributed"));
@@ -757,7 +776,6 @@ fn poll_loop(
     let mut warned = false;
     let mut retry_snapshot = false;
     let mut udp_warned = [false; 2];
-    let mut lost_seen = 0u64;
     let mut degraded_until: Option<Instant> = None;
     while !console::stop_requested() {
         let started = Instant::now();
@@ -826,21 +844,8 @@ fn poll_loop(
         if let Some(s) = &session {
             if last_stats.elapsed() >= Duration::from_secs(2) {
                 last_stats = Instant::now();
-                if let Some(st) = s.stats() {
-                    let lost = st.events_lost as u64 + st.realtime_buffers_lost as u64;
-                    engine.counters.etw_lost.store(lost, Ordering::Relaxed);
-                    if lost > lost_seen {
-                        if degraded_until.is_none() && poll_ms > DEGRADED_POLL_MS {
-                            note(format!(
-                                "warning: ETW lost {} event(s)/buffer(s); polling every {} ms for {} s",
-                                lost - lost_seen,
-                                DEGRADED_POLL_MS,
-                                DEGRADED_HOLD.as_secs()
-                            ));
-                        }
-                        lost_seen = lost;
-                        degraded_until = Some(Instant::now() + DEGRADED_HOLD);
-                    }
+                if observe_loss(&engine, s.stats()) {
+                    degraded_until = Some(Instant::now() + DEGRADED_HOLD);
                 }
             }
         }
@@ -862,6 +867,17 @@ fn poll_loop(
             if last_tick.elapsed() >= Duration::from_secs(1) {
                 last_tick = Instant::now();
                 engine.tick(util::now());
+                if let Some(s) = &session {
+                    if last_stats.elapsed() >= Duration::from_secs(2) {
+                        last_stats = Instant::now();
+                        if observe_loss(&engine, s.stats()) {
+                            degraded_until = Some(Instant::now() + DEGRADED_HOLD);
+                            if poll_ms > DEGRADED_POLL_MS {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -907,7 +923,7 @@ fn run_tui(
             now: util::now(),
             started: engine.started,
             events_per_sec: rate,
-            lost: engine.counters.etw_lost.load(Ordering::Relaxed),
+            lost: *engine.counters.loss.lock().unwrap(),
             dropped: engine.counters.dropped.load(Ordering::Relaxed),
             filter: filter.to_string(),
             sort,
@@ -1016,7 +1032,7 @@ fn run_group_export(
             live_limit: 0,
             changed_since: since,
         });
-        since = now;
+        since = snap.mutation;
         // The destination retains the first error for the controller.
         if emit_aggregates(&snap, "aggregate", now, format, dest, enricher, csv_header).is_err() {
             break;
@@ -1032,4 +1048,55 @@ fn pr2b_unrepresentable_times_rejected_at_parse() {
             "{flag}"
         );
     }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Loss {
+    pub counts: Option<(u64, u64)>,
+    pub stale: bool,
+}
+impl std::fmt::Display for Loss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.counts {
+            Some((e, b)) => write!(
+                f,
+                "{e} events / {b} buffers{}",
+                if self.stale { " (stale)" } else { "" }
+            ),
+            None => f.write_str("unavailable"),
+        }
+    }
+}
+fn loss_counts(st: etw::SessionStats) -> (u64, u64) {
+    (st.events_lost as u64, st.realtime_buffers_lost as u64)
+}
+fn observe_loss(engine: &Engine, stats: Option<etw::SessionStats>) -> bool {
+    let mut loss = engine.counters.loss.lock().unwrap();
+    let Some(st) = stats else {
+        loss.stale = loss.counts.is_some();
+        return false;
+    };
+    let (events, buffers) = loss_counts(st);
+    let (old_e, old_b) = loss.counts.unwrap_or_default();
+    *loss = Loss {
+        counts: Some((events, buffers)),
+        stale: false,
+    };
+    drop(loss);
+    if events > old_e || buffers > old_b {
+        note(format!("warning: ETW loss increased to {events} events, {buffers} real-time buffers; degraded for 60 s"));
+        true
+    } else {
+        false
+    }
+}
+#[test]
+fn pr3_loss_units() {
+    assert_eq!(
+        loss_counts(etw::SessionStats {
+            events_lost: 3,
+            realtime_buffers_lost: 2
+        }),
+        (3, 2)
+    );
 }
