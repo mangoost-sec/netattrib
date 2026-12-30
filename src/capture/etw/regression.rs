@@ -473,7 +473,7 @@ fn pr2b_more_than_64_sessions() {
         ppid: 0,
         create_time: 1,
         session_id: 0,
-        name: String::new(),
+        name: Default::default(),
     });
     REQUIRED.store(65, Ordering::SeqCst);
     let stopped = sweep(Ok(snap.to_vec()), |_| Err(ERROR_INVALID_PARAMETER));

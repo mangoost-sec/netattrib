@@ -2,8 +2,9 @@
 //! Explorer / browser hand-off, process termination, closing a TCP connection and a
 //! last-resort error box.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddrV4;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -36,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::capture::iphlp::IpHelper;
 use crate::model::ConnState;
 use crate::process::query;
-use crate::util::{from_wide, wide, FileTime};
+use crate::util::{wide, wide_os, FileTime};
 use crate::win::{last_error, Handle};
 
 use super::locale::{tr, Language};
@@ -60,17 +61,20 @@ fn explorer() -> PathBuf {
     let mut buf = [0u16; 260];
     let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     let dir = if n > 0 && n < buf.len() {
-        from_wide(&buf[..n])
+        OsString::from_wide(&buf[..n])
     } else {
-        r"C:\Windows".to_string()
+        r"C:\Windows".into()
     };
     PathBuf::from(dir).join("explorer.exe")
 }
 
 /// `explorer.exe /select,"<path>"`. Explorer parses the quotes itself, so the argument must not
 /// be re-quoted by `Command` (Windows paths cannot contain `"`).
-fn select_arg(path: &str) -> String {
-    format!("/select,\"{}\"", path)
+fn select_arg(path: impl AsRef<OsStr>) -> OsString {
+    let mut arg = OsString::from("/select,\"");
+    arg.push(path);
+    arg.push("\"");
+    arg
 }
 
 /// A child process started by the GUI, with no standard handles. Started from Explorer,
@@ -87,7 +91,7 @@ fn detached(program: impl AsRef<OsStr>) -> Command {
 
 /// Opens an Explorer window with `path` selected. Explorer hands the request to the user's
 /// running shell, so the window opens un-elevated even when netattrib is elevated.
-pub fn show_in_explorer(path: &str) -> std::io::Result<()> {
+pub fn show_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
     detached(explorer())
         .raw_arg(select_arg(path))
         .spawn()
@@ -377,11 +381,11 @@ pub fn save_dialog(default_name: &str, title: &str) -> Result<Option<PathBuf>, u
             code => Err(code),
         };
     }
-    Ok(Some(PathBuf::from(from_wide(&file))))
+    Ok(Some(dialog_path(&file)))
 }
 
 /// Modal, single-file picker. Keep shortcuts as files rather than resolving their targets.
-pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<String>, u32> {
+pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<PathBuf>, u32> {
     let title = wide(title);
     let filter = wide(&format!("{all_files} (*.*)\0*.*\0"));
     let mut file = vec![0u16; 32_768];
@@ -397,7 +401,7 @@ pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<String>, u32> 
         ..Default::default()
     };
     if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
-        Ok(Some(from_wide(&file)))
+        Ok(Some(dialog_path(&file)))
     } else {
         match unsafe { CommDlgExtendedError() } {
             0 => Ok(None),
@@ -410,15 +414,15 @@ pub fn open_dialog(title: &str, all_files: &str) -> Result<Option<String>, u32> 
 /// working directory. `Err(1223)` (`ERROR_CANCELLED`) means the user declined the prompt.
 pub fn relaunch_elevated() -> Result<(), u32> {
     let exe = std::env::current_exe().map_err(|e| e.raw_os_error().unwrap_or(0) as u32)?;
-    let args: Vec<String> = std::env::args_os()
+    let args: Vec<OsString> = std::env::args_os()
         .skip(1)
-        .map(|a| quote_arg(&a.to_string_lossy()))
+        .map(|a| quote_native(&a))
         .collect();
     let dir = std::env::current_dir().unwrap_or_default();
     let (exe, args, dir) = (
-        wide(&exe.to_string_lossy()),
-        wide(&args.join(" ")),
-        wide(&dir.to_string_lossy()),
+        wide_os(exe.as_os_str()),
+        wide_os(&args.join(OsStr::new(" "))),
+        wide_os(dir.as_os_str()),
     );
     let h = unsafe {
         ShellExecuteW(
@@ -438,31 +442,35 @@ pub fn relaunch_elevated() -> Result<(), u32> {
     }
 }
 
-/// Quotes one argument for `CommandLineToArgvW` / the MSVC runtime parser.
-fn quote_arg(a: &str) -> String {
-    if !a.is_empty() && !a.contains([' ', '\t', '"']) {
-        return a.to_string();
+fn dialog_path(file: &[u16]) -> PathBuf {
+    OsString::from_wide(&file[..file.iter().position(|&u| u == 0).unwrap_or(file.len())]).into()
+}
+/// Quote UTF-16 code units for the MSVC runtime, including trailing backslashes.
+fn quote_native(arg: &OsStr) -> OsString {
+    if !arg.is_empty() && !arg.encode_wide().any(|u| matches!(u, 9 | 32 | 34)) {
+        return arg.to_owned();
     }
-    let mut out = String::from('"');
-    let mut backslashes = 0usize;
-    for c in a.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.push_str(&"\\".repeat(2 * backslashes + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            c => {
-                out.push_str(&"\\".repeat(backslashes));
-                out.push(c);
-                backslashes = 0;
-            }
+    let mut units = vec![34];
+    let mut slashes = 0;
+    for u in arg.encode_wide() {
+        if u == 92 {
+            slashes += 1;
+            continue;
         }
+        units.extend(std::iter::repeat_n(
+            92,
+            if u == 34 { 2 * slashes + 1 } else { slashes },
+        ));
+        units.push(u);
+        slashes = 0;
     }
-    out.push_str(&"\\".repeat(2 * backslashes));
-    out.push('"');
-    out
+    units.extend(std::iter::repeat_n(92, slashes * 2));
+    units.push(34);
+    OsString::from_wide(&units)
+}
+#[cfg(test)]
+fn quote_arg(s: &str) -> OsString {
+    quote_native(OsStr::new(s))
 }
 
 #[cfg(test)]
@@ -692,4 +700,20 @@ mod tests {
         assert_eq!(quote_arg("C:\\My Logs\\"), "\"C:\\My Logs\\\\\"");
         assert_eq!(quote_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
     }
+}
+
+#[test]
+fn pr4b_distinct_save_targets() {
+    let paths = [0xd800, 0xd801, 0xfffd].map(|unit| dialog_path(&[67, 58, 92, unit, 0]));
+    assert_ne!(paths[0], paths[1]);
+    assert_ne!(paths[0], paths[2]);
+}
+#[test]
+fn pr4b_wide_quoted_argument() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let arg = std::ffi::OsString::from_wide(&[97, 32, 0xd800, 92]);
+    assert_eq!(
+        quote_native(&arg).encode_wide().collect::<Vec<_>>(),
+        [34, 97, 32, 0xd800, 92, 92, 34]
+    );
 }

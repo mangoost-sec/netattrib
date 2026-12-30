@@ -22,19 +22,26 @@ pub struct Filter {
 }
 
 impl Filter {
-    pub fn new(exes: &[String], paths: &[String], pids: &[u32], tree: bool) -> Self {
+    pub fn new(
+        exes: &[std::ffi::OsString],
+        paths: &[std::ffi::OsString],
+        pids: &[u32],
+        tree: bool,
+    ) -> Self {
         let mut ex = Vec::new();
         for e in exes {
             let g = Glob::new(e);
             // `--filter-exe winword` is accepted as shorthand for `winword.exe`.
-            if g.is_literal() && !e.to_lowercase().ends_with(".exe") {
-                ex.push(Glob::new(&format!("{}.exe", e)));
+            if g.is_literal() && !e.to_string_lossy().to_lowercase().ends_with(".exe") {
+                let mut alt = e.clone();
+                alt.push(".exe");
+                ex.push(Glob::new(alt));
             }
             ex.push(g);
         }
         Filter {
             exes: ex,
-            paths: paths.iter().map(|p| Glob::new(p)).collect(),
+            paths: paths.iter().map(Glob::new).collect(),
             pids: pids
                 .iter()
                 .map(|&pid| PidSpec {
@@ -63,7 +70,14 @@ impl Filter {
     }
 
     /// `name_lc` / `path_lc` must be lower-case.
-    pub fn matches(&self, pid: u32, create_time: FileTime, name_lc: &str, path_lc: &str) -> bool {
+    pub fn matches(
+        &self,
+        pid: u32,
+        create_time: FileTime,
+        name_lc: impl AsRef<std::ffi::OsStr>,
+        path_lc: impl AsRef<std::ffi::OsStr>,
+    ) -> bool {
+        let (name_lc, path_lc) = (name_lc.as_ref(), path_lc.as_ref());
         if self.is_empty() {
             return true;
         }
@@ -85,7 +99,9 @@ impl Filter {
     pub fn suggestions(&self, snap: &[SnapEntry]) -> Vec<(String, Vec<String>)> {
         let mut out = Vec::new();
         for g in &self.exes {
-            let any = snap.iter().any(|e| g.matches_lc(&e.name.to_lowercase()));
+            let any = snap
+                .iter()
+                .any(|e| g.matches_lc(crate::util::lower_os(&e.name)));
             if any {
                 continue;
             }
@@ -99,8 +115,8 @@ impl Filter {
             }
             let mut similar: Vec<String> = snap
                 .iter()
-                .filter(|e| e.name.to_lowercase().contains(&stem))
-                .map(|e| format!("{} (pid {})", e.name, e.pid))
+                .filter(|e| e.name.to_string_lossy().to_lowercase().contains(&stem))
+                .map(|e| format!("{} (pid {})", e.name.to_string_lossy(), e.pid))
                 .collect();
             similar.sort();
             similar.dedup();

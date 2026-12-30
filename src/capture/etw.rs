@@ -58,7 +58,7 @@ use crate::dns::parse_query_results;
 use crate::model::{canonical, DnsAnswer, FlowKey, Proto};
 use crate::process::query::normalize_nt_path;
 use crate::process::Seed;
-use crate::util::{from_wide, wide, FileTime};
+use crate::util::{wide, FileTime};
 
 pub const KERNEL_NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
 pub const KERNEL_PROCESS: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
@@ -739,12 +739,17 @@ unsafe fn dispatch(rec: &EVENT_RECORD) {
                 };
                 let ppid = tdh_u32(rec, w!("ParentProcessID")).unwrap_or(0);
                 let session_id = tdh_u32(rec, w!("SessionID")).unwrap_or(0);
-                let nt = tdh_wstr(rec, w!("ImageName")).unwrap_or_default();
+                let nt = tdh_raw(rec, w!("ImageName"))
+                    .and_then(|b| decode_os(&b))
+                    .unwrap_or_default();
                 let path = normalize_nt_path(&nt);
                 if console::capture_failed() {
                     return;
                 }
-                let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_owned();
                 ctx.engine.on_process_start(Seed {
                     pid,
                     ppid,
@@ -842,6 +847,10 @@ unsafe fn tdh_wstr(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {
     decode_wstr(&tdh_raw(rec, name)?)
 }
 fn decode_wstr(b: &[u8]) -> Option<String> {
+    decode_os(b)?.into_string().ok()
+}
+fn decode_os(b: &[u8]) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
     if !b.len().is_multiple_of(2) {
         return None;
     }
@@ -849,7 +858,9 @@ fn decode_wstr(b: &[u8]) -> Option<String> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    Some(from_wide(&w))
+    Some(std::ffi::OsString::from_wide(
+        &w[..w.iter().position(|&u| u == 0).unwrap_or(w.len())],
+    ))
 }
 
 unsafe fn tdh_astr(rec: &EVENT_RECORD, name: PCWSTR) -> Option<String> {

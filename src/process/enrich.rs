@@ -71,7 +71,7 @@ fn run(rx: Receiver<Weak<Process>>, files: Option<SyncSender<Weak<Process>>>) {
 
 /// Per image path (lower-cased): the file's `(len, mtime)` when the result was computed, so a
 /// binary replaced in place (an update) is checked again.
-type FileCache<T> = HashMap<String, (u64, SystemTime, Instant, T)>;
+type FileCache<T> = HashMap<std::ffi::OsString, (u64, SystemTime, Instant, T)>;
 
 fn run_files(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
     let provider = if hash { Sha256Provider::open() } else { None };
@@ -79,10 +79,10 @@ fn run_files(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
     let mut signatures: FileCache<Option<Verification>> = HashMap::new();
     while let Ok(first) = rx.recv() {
         // Coalesce a bounded burst. Only weak references wait behind a slow file.
-        let mut batch: HashMap<String, Vec<Weak<Process>>> = HashMap::new();
+        let mut batch: HashMap<std::path::PathBuf, Vec<Weak<Process>>> = HashMap::new();
         for job in std::iter::once(first).chain(rx.try_iter().take(1023)) {
             if let Some(p) = job.upgrade() {
-                batch.entry(p.path.clone()).or_default().push(job);
+                batch.entry(p.native_path.clone()).or_default().push(job);
             }
         }
         for jobs in batch.into_values() {
@@ -111,7 +111,10 @@ fn run_files(rx: Receiver<Weak<Process>>, hash: bool, verify: bool) {
     }
 }
 
-pub(super) fn trim_cache<T>(cache: &mut HashMap<String, T>, deadline: impl Fn(&T) -> Instant) {
+pub(super) fn trim_cache<K: Clone + Ord + std::hash::Hash, T>(
+    cache: &mut HashMap<K, T>,
+    deadline: impl Fn(&T) -> Instant,
+) {
     const MAX: usize = 4096;
     if cache.len() < MAX {
         return;
@@ -133,19 +136,19 @@ pub(super) fn trim_cache<T>(cache: &mut HashMap<String, T>, deadline: impl Fn(&T
 fn cached<T: Clone>(
     p: &Process,
     cache: &mut FileCache<Option<T>>,
-    compute: impl FnOnce(&str) -> Option<T>,
+    compute: impl FnOnce(&std::path::Path) -> Option<T>,
 ) -> Option<T> {
-    if !std::path::Path::new(&p.path).is_absolute() {
+    if !p.native_path.is_absolute() {
         return None;
     }
-    let meta = std::fs::metadata(&p.path).ok()?;
+    let meta = std::fs::metadata(&p.native_path).ok()?;
     let (len, mtime) = (meta.len(), meta.modified().ok()?);
     if let Some((l, m, until, v)) = cache.get(&p.key) {
         if *l == len && *m == mtime && *until > Instant::now() {
             return v.clone();
         }
     }
-    let v = Some(compute(&p.path)?);
+    let v = Some(compute(&p.native_path)?);
     trim_cache(cache, |v| v.2);
     cache.insert(
         p.key.clone(),
@@ -203,11 +206,7 @@ fn pr4_transient_file_not_permanent() {
         create_time: 1,
         session_id: 0,
         name: "app.exe".into(),
-        path: std::env::current_exe()
-            .unwrap()
-            .into_os_string()
-            .into_string()
-            .unwrap(),
+        path: std::env::current_exe().unwrap().into_os_string(),
         attribution: crate::model::Attribution::Exact,
         exit_time: None,
     });

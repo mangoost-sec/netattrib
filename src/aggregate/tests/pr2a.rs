@@ -7,7 +7,7 @@ fn seed(pid: u32, ppid: u32, ct: u64, name: &str) -> Seed {
         create_time: ct,
         session_id: 2,
         name: name.into(),
-        path: format!(r"C:\Apps\{name}"),
+        path: format!(r"C:\Apps\{name}").into(),
         attribution: Attribution::Exact,
         exit_time: None,
     }

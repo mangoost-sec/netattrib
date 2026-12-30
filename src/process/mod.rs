@@ -56,7 +56,8 @@ pub struct Process {
     /// Full normalized DOS path; empty when it could not be determined.
     pub path: String,
     /// Aggregation key: lower-cased path, or lower-cased name when the path is unknown.
-    pub key: String,
+    pub key: std::ffi::OsString,
+    pub native_path: std::path::PathBuf,
     pub session_id: u32,
     included: AtomicBool,
     pub attribution: Attribution,
@@ -118,8 +119,8 @@ pub struct Seed {
     pub ppid: u32,
     pub create_time: FileTime,
     pub session_id: u32,
-    pub name: String,
-    pub path: String,
+    pub name: std::ffi::OsString,
+    pub path: std::ffi::OsString,
     pub attribution: Attribution,
     pub exit_time: Option<FileTime>,
 }
@@ -132,8 +133,11 @@ pub struct ProcessTable {
     enrich: SyncSender<Weak<Process>>,
 }
 
-fn file_name(path: &str) -> &str {
-    path.rsplit(['\\', '/']).next().unwrap_or(path)
+fn file_name(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    std::path::Path::new(path)
+        .file_name()
+        .unwrap_or_default()
+        .into()
 }
 
 impl ProcessTable {
@@ -215,8 +219,8 @@ impl ProcessTable {
     }
 
     fn add(&mut self, seed: Seed, exit_time: Option<FileTime>, placeholder: bool) -> Arc<Process> {
-        let name_lc = seed.name.to_lowercase();
-        let path_lc = seed.path.to_lowercase();
+        let name_lc = crate::util::lower_os(&seed.name);
+        let path_lc = crate::util::lower_os(&seed.path);
         // netattrib never reports itself (its own PTR lookups would only add noise).
         let reportable = seed.pid != std::process::id();
         let direct = reportable
@@ -237,8 +241,9 @@ impl ProcessTable {
             ppid: seed.ppid,
             create_time: seed.create_time,
             exit_time: AtomicU64::new(exit_time.unwrap_or(0)),
-            name: seed.name,
-            path: seed.path,
+            name: seed.name.to_string_lossy().into_owned(),
+            path: seed.path.to_string_lossy().into_owned(),
+            native_path: seed.path.into(),
             key,
             session_id: seed.session_id,
             included: AtomicBool::new(included),
@@ -353,8 +358,8 @@ impl ProcessTable {
             ppid: 0,
             create_time,
             session_id: 0,
-            name: short_name.to_string(),
-            path: String::new(),
+            name: short_name.into(),
+            path: Default::default(),
             attribution: Attribution::Exited,
             exit_time: Some(ts),
         });
@@ -406,9 +411,9 @@ impl ProcessTable {
                 if ct <= ts {
                     let path = source::image_path(pid, Some(&h)).unwrap_or_default();
                     let name = if path.is_empty() {
-                        format!("pid{}", pid)
+                        format!("pid{}", pid).into()
                     } else {
-                        file_name(&path).to_string()
+                        file_name(&path)
                     };
                     let ppid = source::snapshot()
                         .ok()
@@ -462,7 +467,7 @@ impl ProcessTable {
                 create_time: ts.saturating_sub(1),
                 session_id: 0,
                 name: "<exited>".into(),
-                path: String::new(),
+                path: Default::default(),
                 attribution: Attribution::Exited,
                 exit_time: Some(ts),
             },
@@ -501,17 +506,17 @@ impl ProcessTable {
 
 fn seed_from_snapshot(e: &SnapEntry) -> Seed {
     let (name, path) = match e.pid {
-        0 => ("System Idle Process".to_string(), String::new()),
-        4 => ("System".to_string(), String::new()),
+        0 => ("System Idle Process".into(), Default::default()),
+        4 => ("System".into(), Default::default()),
         pid => {
             // Never retry by PID: it may already refer to a replacement process.
             let path = source::open_limited(pid)
                 .filter(|h| e.create_time != 0 && source::create_time_of(h) == Some(e.create_time))
                 .and_then(|h| source::image_path_win32(&h))
-                .filter(|p| p.contains('\\'))
+                .filter(|p| std::path::Path::new(p).is_absolute())
                 .unwrap_or_default();
             let name = if e.name.is_empty() {
-                file_name(&path).to_string()
+                file_name(&path)
             } else {
                 e.name.clone()
             };
@@ -566,14 +571,14 @@ mod tests {
         pub fn snapshot() -> std::io::Result<Vec<SnapEntry>> {
             Ok(SNAP.with_borrow(Clone::clone))
         }
-        pub fn image_path_win32(_: &Option<FileTime>) -> Option<String> {
+        pub fn image_path_win32(_: &Option<FileTime>) -> Option<std::ffi::OsString> {
             (!WIN32_FAILS.get()).then(|| r"C:\A.exe".into())
         }
-        pub fn image_path_nt(_: u32) -> Option<String> {
+        pub fn image_path_nt(_: u32) -> Option<std::ffi::OsString> {
             PID_CALLS.set(PID_CALLS.get() + 1);
             Some(r"C:\other\B.exe".into())
         }
-        pub fn image_path(pid: u32, h: Option<&Option<FileTime>>) -> Option<String> {
+        pub fn image_path(pid: u32, h: Option<&Option<FileTime>>) -> Option<std::ffi::OsString> {
             h.and_then(image_path_win32).or_else(|| image_path_nt(pid))
         }
     }
@@ -604,7 +609,7 @@ mod tests {
             assert_eq!(source::PID_CALLS.get(), 0);
             assert_eq!(
                 (&*p.name, &*p.path, &*p.key, p.included()),
-                ("A.exe", "", "a.exe", false)
+                ("A.exe", "", std::ffi::OsStr::new("a.exe"), false)
             );
         }
         source::HANDLE.set(Some(Some(1)));
@@ -642,7 +647,7 @@ mod tests {
             create_time: ct,
             session_id: 1,
             name: name.into(),
-            path: format!("C:\\bin\\{}", name),
+            path: format!("C:\\bin\\{}", name).into(),
             attribution: Attribution::Exact,
             exit_time: None,
         }

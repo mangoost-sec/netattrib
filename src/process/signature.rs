@@ -88,12 +88,12 @@ impl Verification {
     }
 }
 
-pub fn verify(path: &str) -> Verification {
-    let Ok(file) = File::open(path) else {
+pub fn verify(path: impl AsRef<std::path::Path>) -> Verification {
+    let Ok(file) = File::open(&path) else {
         return Verification(Ok(Signature::Unavailable));
     };
     let h = file.as_raw_handle() as HANDLE;
-    let wpath = wide(path);
+    let wpath = crate::util::wide_os(path.as_ref().as_os_str());
     let embedded = check_embedded(&wpath, h);
     if embedded.result != TRUST_E_NOSIGNATURE {
         return classify(embedded, Via::File);
@@ -306,19 +306,19 @@ mod bench {
     #[ignore]
     fn cost_of_verifying_running_images() {
         use crate::process::query;
-        let mut paths: Vec<String> = query::snapshot()
+        let mut paths: Vec<_> = query::snapshot()
             .unwrap()
             .iter()
             .filter_map(|e| query::image_path(e.pid, query::open_limited(e.pid).as_ref()))
             .collect();
-        paths.sort_by_key(|p| p.to_lowercase());
-        paths.dedup_by_key(|p| p.to_lowercase());
+        paths.sort_by_key(|p| crate::util::lower_os(p));
+        paths.dedup_by_key(|p| crate::util::lower_os(p));
         let t = std::time::Instant::now();
         let mut counts = std::collections::BTreeMap::new();
         for p in &paths {
             let sig = super::verify(p);
             if sig.is_untrusted() {
-                println!("  {sig:?}: {p}");
+                println!("  {sig:?}: {p:?}");
             }
             let kind = sig.status();
             *counts.entry(kind).or_insert(0) += 1;
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn catalog_signed_windows_binary() {
         // Inbox binaries are signed through the system catalogs.
-        let sig = verify(&system32("cmd.exe"));
+        let sig = verify(system32("cmd.exe"));
         match &sig.0 {
             Ok(Signature::Signed { signer, .. }) => {
                 assert!(signer.contains("Microsoft"), "{signer}")
@@ -361,7 +361,7 @@ mod tests {
     fn unsigned_and_missing_files() {
         // The test binary cargo just linked carries no signature and is in no catalog.
         let me = std::env::current_exe().unwrap();
-        let sig = verify(&me.to_string_lossy());
+        let sig = verify(&me);
         assert_eq!(sig.0, Ok(Signature::Unsigned));
         assert!(sig.is_untrusted() && sig.signer().is_none());
         assert_eq!(
@@ -397,7 +397,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("tampered.exe");
         std::fs::write(&copy, &bytes).unwrap();
-        let sig = verify(&copy.to_string_lossy());
+        let sig = verify(&copy);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             sig.0,

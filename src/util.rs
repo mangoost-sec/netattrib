@@ -86,6 +86,31 @@ pub fn date(ft: FileTime) -> String {
     format!("{:04}-{:02}-{:02}", p.y, p.mo, p.d)
 }
 
+pub fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain([0]).collect()
+}
+pub fn lower_os(s: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut units = Vec::new();
+    for unit in char::decode_utf16(s.encode_wide()) {
+        match unit {
+            Ok(c) => {
+                for folded in c.to_lowercase() {
+                    units.extend_from_slice(folded.encode_utf16(&mut [0; 2]));
+                }
+            }
+            Err(e) => units.push(e.unpaired_surrogate()),
+        }
+    }
+    std::ffi::OsString::from_wide(&units)
+}
+fn scalars(s: &std::ffi::OsStr) -> Vec<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    char::decode_utf16(s.encode_wide())
+        .map(|r| r.map_or_else(|e| e.unpaired_surrogate() as u32, |c| c as u32))
+        .collect()
+}
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -112,15 +137,16 @@ pub unsafe fn from_wide_ptr(p: *const u16, limit: usize) -> Option<String> {
 /// Case-insensitive wildcard matcher supporting `*` and `?`.
 #[derive(Debug, Clone)]
 pub struct Glob {
-    pat: Vec<char>,
+    pat: Vec<u32>,
     raw: String,
 }
 
 impl Glob {
-    pub fn new(pattern: &str) -> Self {
+    pub fn new(pattern: impl AsRef<std::ffi::OsStr>) -> Self {
+        let pattern = pattern.as_ref();
         Glob {
-            pat: pattern.to_lowercase().chars().collect(),
-            raw: pattern.to_string(),
+            pat: scalars(&lower_os(pattern)),
+            raw: pattern.to_string_lossy().into_owned(),
         }
     }
 
@@ -129,19 +155,19 @@ impl Glob {
     }
 
     pub fn is_literal(&self) -> bool {
-        !self.pat.iter().any(|&c| c == '*' || c == '?')
+        !self.pat.iter().any(|&c| c == '*' as u32 || c == '?' as u32)
     }
 
     /// `text` must already be lower-cased by the caller (hot path, avoids re-allocating).
-    pub fn matches_lc(&self, text: &str) -> bool {
-        let t: Vec<char> = text.chars().collect();
+    pub fn matches_lc(&self, text: impl AsRef<std::ffi::OsStr>) -> bool {
+        let t = scalars(text.as_ref());
         let (p, mut pi, mut ti) = (&self.pat, 0usize, 0usize);
         let (mut star, mut mark) = (usize::MAX, 0usize);
         while ti < t.len() {
-            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            if pi < p.len() && (p[pi] == '?' as u32 || p[pi] == t[ti]) {
                 pi += 1;
                 ti += 1;
-            } else if pi < p.len() && p[pi] == '*' {
+            } else if pi < p.len() && p[pi] == '*' as u32 {
                 star = pi;
                 mark = ti;
                 pi += 1;
@@ -153,7 +179,7 @@ impl Glob {
                 return false;
             }
         }
-        while pi < p.len() && p[pi] == '*' {
+        while pi < p.len() && p[pi] == '*' as u32 {
             pi += 1;
         }
         pi == p.len()

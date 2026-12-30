@@ -1,5 +1,6 @@
 //! On-demand Restart Manager lookup and navigation into the live snapshot.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Align, Layout};
@@ -24,11 +25,11 @@ enum Lookup {
     #[default]
     NotCollected,
     Pending {
-        path: String,
+        path: PathBuf,
         rx: Receiver<LookupResult>,
     },
     Complete {
-        path: String,
+        path: PathBuf,
         result: LookupResult,
     },
 }
@@ -38,14 +39,15 @@ pub(super) struct FileLookup {
     input: String,
     invalid_path: bool,
     dialog_error: Option<u32>,
-    queued: Option<String>,
+    queued: Option<PathBuf>,
     lookup: Lookup,
 }
 
 impl FileLookup {
-    pub fn submit(&mut self, path: String, ctx: &egui::Context) {
-        self.input = path;
-        self.start(ctx);
+    pub fn submit(&mut self, path: PathBuf, ctx: &egui::Context) {
+        // Do not put an approximate value in the editable path box.
+        self.input = path.to_str().unwrap_or_default().into();
+        self.enqueue(path, ctx);
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -54,6 +56,10 @@ impl FileLookup {
             self.invalid_path = true;
             return;
         };
+        self.enqueue(path.into(), ctx);
+    }
+    fn enqueue(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.dialog_error = None;
         self.invalid_path = false;
         if matches!(self.lookup, Lookup::Pending { .. }) {
             // Replace the queued request, not the running OS call (which cannot be cancelled).
@@ -63,7 +69,7 @@ impl FileLookup {
         self.collect(path, ctx);
     }
 
-    fn collect(&mut self, path: String, ctx: &egui::Context) {
+    fn collect(&mut self, path: PathBuf, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         let (target, ctx) = (path.clone(), ctx.clone());
         self.lookup = match std::thread::Builder::new()
@@ -167,12 +173,19 @@ impl FileLookup {
         } else {
             t("Looking up holders for…", "Поиск владельцев файла…")
         });
-        ui.monospace(path);
+        ui.monospace(path.display().to_string());
         if let Some(queued) = &self.queued {
             ui.weak(t("Next lookup", "Следующий поиск"));
-            ui.monospace(queued);
+            ui.monospace(queued.display().to_string());
         }
-        if restart_manager::file_path(&self.input) != Some(self.queued.as_deref().unwrap_or(path)) {
+        if path.to_str().is_none() {
+            ui.weak(t(
+                "Native filename cannot be edited as Unicode",
+                "Имя файла нельзя редактировать как Unicode",
+            ));
+        } else if restart_manager::file_path(&self.input).map(Path::new)
+            != Some(self.queued.as_deref().unwrap_or(path))
+        {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 t(

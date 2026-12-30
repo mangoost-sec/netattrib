@@ -324,7 +324,7 @@ struct RowMenuTarget {
 
 enum NodeAction {
     Investigate(Investigate),
-    ShowInExplorer(String),
+    ShowInExplorer(PathBuf),
     VirusTotal(Arc<Process>),
     Terminate(KillTarget),
 }
@@ -333,7 +333,7 @@ enum NodeAction {
 enum Investigate {
     Details(Ident, Option<RowRef>),
     Flows(Ident),
-    FindHolders(String),
+    FindHolders(PathBuf),
     Copy(String),
 }
 
@@ -629,7 +629,7 @@ impl App {
                         lang.text("SHA-256 (CNG) is unavailable", "SHA-256 (CNG) недоступен")
                             .to_string()
                     })
-                    .and_then(|prov| prov.hash_file(&p.path).map_err(|e| e.to_string()));
+                    .and_then(|prov| prov.hash_file(&p.native_path).map_err(|e| e.to_string()));
                 let notice = match digest {
                     Ok(h) => {
                         let url = virustotal_file(&h);
@@ -2067,7 +2067,7 @@ fn investigation_menu(
     }
     if ui
         .add_enabled(
-            !p.path.is_empty(),
+            p.native_path.is_absolute(),
             egui::Button::new(t(
                 "Find file holders (File lookup)",
                 "Найти, кто удерживает файл",
@@ -2076,14 +2076,14 @@ fn investigation_menu(
         .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
         .clicked()
     {
-        action = Some(Investigate::FindHolders(p.path.clone()));
+        action = Some(Investigate::FindHolders(p.native_path.clone()));
     }
     if ui.button(t("Copy PID", "Копировать PID")).clicked() {
         action = Some(Investigate::Copy(p.pid.to_string()));
     }
     if ui
         .add_enabled(
-            !p.path.is_empty(),
+            !p.path.is_empty() && p.native_path.to_str().is_some(),
             egui::Button::new(t("Copy executable path", "Копировать путь к файлу")),
         )
         .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
@@ -2101,7 +2101,7 @@ fn investigation_menu(
 fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>, lang: Language) -> Option<NodeAction> {
     let t = |en, ru| lang.text(en, ru);
     let mut action = investigation_menu(ui, p, None, lang).map(NodeAction::Investigate);
-    let has_path = !p.path.is_empty();
+    let has_path = p.native_path.is_absolute();
     ui.separator();
     if ui
         .add_enabled(
@@ -2111,7 +2111,7 @@ fn process_menu(ui: &mut egui::Ui, p: &Arc<Process>, lang: Language) -> Option<N
         .on_disabled_hover_text(t("The image path is unknown", "Путь к файлу неизвестен"))
         .clicked()
     {
-        action = Some(NodeAction::ShowInExplorer(p.path.clone()));
+        action = Some(NodeAction::ShowInExplorer(p.native_path.clone()));
     }
     ui.separator();
     let vt = ui
@@ -2848,7 +2848,7 @@ mod tests {
                 create_time,
                 session_id,
                 name: name.into(),
-                path: format!("C:\\Apps\\{}", name),
+                path: format!("C:\\Apps\\{}", name).into(),
                 attribution: Attribution::Exact,
                 exit_time: None,
             });
@@ -3092,7 +3092,7 @@ mod tests {
         let mut holder = crate::process::restart_manager::Holder {
             pid: proc.pid,
             create_time: proc.create_time,
-            name: String::new(),
+            name: Default::default(),
         };
         assert_eq!(
             file_lookup::live_instance(&snap, &holder),
@@ -3367,7 +3367,7 @@ mod tests {
                 create_time: pid as u64,
                 session_id,
                 name: "x.exe".into(),
-                path: String::new(),
+                path: Default::default(),
                 attribution: Attribution::Exact,
                 exit_time: None,
             });

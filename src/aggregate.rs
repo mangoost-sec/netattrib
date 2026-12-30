@@ -198,7 +198,7 @@ struct PendingDns {
 const MAX_EARLY_DNS: usize = 4096;
 const EARLY_DNS_TTL: u64 = 300 * TICKS_PER_SEC;
 struct EarlyDns {
-    key: String,
+    key: std::ffi::OsString,
     ts: FileTime,
     name: String,
 }
@@ -212,7 +212,7 @@ pub struct State {
     flows: HashMap<FlowKey, Flow>,
     tombstones: HashMap<FlowKey, FileTime>,
     exes: Vec<ExeStats>,
-    exe_index: HashMap<String, usize>,
+    exe_index: HashMap<std::ffi::OsString, usize>,
     listen_ports: HashSet<u16>,
     listeners: HashMap<(Proto, SocketAddr, u32), Listener>,
     pending: HashMap<FlowKey, Vec<NetEvent>>,
@@ -1627,7 +1627,7 @@ mod tests {
                 create_time: S,
                 session_id: 1,
                 name: name.into(),
-                path: format!("C:\\Apps\\{}", name),
+                path: format!("C:\\Apps\\{}", name).into(),
                 attribution: Attribution::Exact,
                 exit_time: None,
             });
@@ -1675,8 +1675,8 @@ mod tests {
             ppid: 1,
             create_time,
             session_id: 1,
-            name: format!("pid{pid}.exe"),
-            path: String::new(),
+            name: format!("pid{pid}.exe").into(),
+            path: Default::default(),
             attribution: Attribution::Exact,
             exit_time: None,
         });
@@ -1812,7 +1812,7 @@ mod tests {
                 create_time: 3 * S,
                 session_id: 1,
                 name: "replacement.exe".into(),
-                path: String::new(),
+                path: Default::default(),
                 attribution: Attribution::Exact,
                 exit_time: None,
             });
@@ -2136,7 +2136,7 @@ mod tests {
                 create_time: 5 * S,
                 session_id: 1,
                 name: "replacement.exe".into(),
-                path: String::new(),
+                path: Default::default(),
                 attribution: Attribution::Exact,
                 exit_time: None,
             });

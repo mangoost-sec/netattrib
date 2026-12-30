@@ -28,6 +28,8 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::util::{filetime_to_u64, from_wide, wide, FileTime};
 use crate::win::Handle;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
@@ -38,7 +40,7 @@ pub struct SnapEntry {
     pub ppid: u32,
     pub create_time: FileTime,
     pub session_id: u32,
-    pub name: String,
+    pub name: OsString,
 }
 
 #[repr(C)]
@@ -152,9 +154,9 @@ fn parse_snapshot(buf: &[u64], used: usize) -> std::io::Result<Vec<SnapEntry>> {
         let pid = info.unique_process_id as u32;
         let name = if info.image_name.length == 0 {
             if pid == 0 {
-                "System Idle Process".to_string()
+                "System Idle Process".into()
             } else {
-                String::new()
+                OsString::new()
             }
         } else {
             let bytes = info.image_name.length as usize;
@@ -170,7 +172,7 @@ fn parse_snapshot(buf: &[u64], used: usize) -> std::io::Result<Vec<SnapEntry>> {
                 return Err(incomplete());
             }
             let s = unsafe { std::slice::from_raw_parts(base.add(start).cast::<u16>(), bytes / 2) };
-            String::from_utf16_lossy(s)
+            OsString::from_wide(s)
         };
         out.push(SnapEntry {
             pid,
@@ -207,7 +209,7 @@ pub fn create_time_of(h: &Handle) -> Option<FileTime> {
     Some(filetime_to_u64(&c))
 }
 
-pub fn image_path_win32(h: &Handle) -> Option<String> {
+pub fn image_path_win32(h: &Handle) -> Option<OsString> {
     let mut buf = vec![0u16; 32_768];
     let mut len = buf.len() as u32;
     if unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) }
@@ -215,11 +217,11 @@ pub fn image_path_win32(h: &Handle) -> Option<String> {
     {
         return None;
     }
-    Some(String::from_utf16_lossy(buf.get(..len as usize)?))
+    Some(OsString::from_wide(buf.get(..len as usize)?))
 }
 
 /// NT image path for any live PID, no handle required.
-pub fn image_path_nt(pid: u32) -> Option<String> {
+pub fn image_path_nt(pid: u32) -> Option<OsString> {
     image_with(pid, |info| unsafe {
         NtQuerySystemInformation(
             SYSTEM_PROCESS_ID_INFORMATION,
@@ -229,7 +231,10 @@ pub fn image_path_nt(pid: u32) -> Option<String> {
         )
     })
 }
-fn image_with(pid: u32, mut query: impl FnMut(&mut SystemProcessIdInfo) -> i32) -> Option<String> {
+fn image_with(
+    pid: u32,
+    mut query: impl FnMut(&mut SystemProcessIdInfo) -> i32,
+) -> Option<OsString> {
     let mut cap: usize = 1024;
     for _ in 0..2 {
         let mut buf = vec![0u16; cap];
@@ -260,7 +265,7 @@ fn image_with(pid: u32, mut query: impl FnMut(&mut SystemProcessIdInfo) -> i32) 
         {
             return None;
         }
-        return Some(String::from_utf16_lossy(
+        return Some(OsString::from_wide(
             buf.get(..usize::from(image.length) / 2)?,
         ));
     }
@@ -268,7 +273,7 @@ fn image_with(pid: u32, mut query: impl FnMut(&mut SystemProcessIdInfo) -> i32) 
 }
 
 /// Best-effort full DOS path for a live PID: documented API first, then the NT fallback.
-pub fn image_path(pid: u32, handle: Option<&Handle>) -> Option<String> {
+pub fn image_path(pid: u32, handle: Option<&Handle>) -> Option<OsString> {
     if let Some(h) = handle {
         if let Some(p) = image_path_win32(h) {
             return Some(p);
@@ -390,7 +395,11 @@ fn load_device_map() -> DeviceMap {
         if n == 0 {
             continue;
         }
-        let dev = from_wide(&target);
+        let Ok(dev) = String::from_utf16(
+            &target[..target.iter().position(|&x| x == 0).unwrap_or(target.len())],
+        ) else {
+            continue;
+        };
         if !dev.is_empty() {
             entries.push((dev.to_lowercase(), drive));
         }
@@ -422,7 +431,27 @@ fn map_device(nt: &str, map: &DeviceMap) -> Option<String> {
 }
 
 /// Converts kernel image paths into user-facing DOS paths.
-pub fn normalize_nt_path(nt: &str) -> String {
+pub fn normalize_nt_path(nt: impl AsRef<OsStr>) -> OsString {
+    let nt = nt.as_ref();
+    if let Some(s) = nt.to_str() {
+        return normalize_unicode(s).into();
+    }
+    // Map only a representable directory prefix. Never substitute U+FFFD for
+    // a filename or send display text back to the file system.
+    let wide: Vec<_> = nt.encode_wide().collect();
+    let mut end = 0;
+    for unit in char::decode_utf16(wide.iter().copied()) {
+        match unit {
+            Ok(c) => end += c.len_utf16(),
+            Err(_) => break,
+        }
+    }
+    let prefix = OsString::from_wide(&wide[..end]);
+    let mut result = OsString::from(normalize_unicode(prefix.to_str().unwrap()));
+    result.push(OsString::from_wide(&wide[end..]));
+    result
+}
+fn normalize_unicode(nt: &str) -> String {
     if let Some(rest) = nt.strip_prefix("\\??\\") {
         if rest
             .get(..4)
@@ -496,14 +525,17 @@ mod tests {
     fn nt_path_roundtrip_for_self() {
         let me = std::process::id();
         let nt = image_path_nt(me).expect("nt path");
-        assert!(nt.starts_with("\\Device\\"), "{}", nt);
+        assert!(nt.to_string_lossy().starts_with("\\Device\\"), "{nt:?}");
         let dos = normalize_nt_path(&nt);
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(dos.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(
+            crate::util::lower_os(&dos),
+            crate::util::lower_os(exe.as_os_str())
+        );
         let h = open_limited(me).unwrap();
         assert_eq!(
-            image_path_win32(&h).unwrap().to_lowercase(),
-            dos.to_lowercase()
+            crate::util::lower_os(&image_path_win32(&h).unwrap()),
+            crate::util::lower_os(&dos)
         );
     }
 
@@ -628,4 +660,36 @@ fn pr2b_unc_is_absolute() {
         r"\\server\share\app.exe"
     );
     assert!(std::path::Path::new(&normalize_nt_path(r"\??\Volume{abc}\app.exe")).is_absolute());
+}
+
+#[test]
+fn pr4b_nt_image_identity() {
+    let names = [0xd800, 0xd801, 0xfffd].map(|u| {
+        image_with(1, |i| {
+            unsafe {
+                *i.image_name.buffer = u;
+            }
+            i.image_name.length = 2;
+            0
+        })
+        .unwrap()
+    });
+    assert_ne!(names[0], names[1]);
+    assert_ne!(names[0], names[2]);
+}
+#[test]
+fn pr4b_snapshot_basename_identity() {
+    let names = [0xd800, 0xd801].map(|u| {
+        let mut buf = [0u64; 32];
+        let base = buf.as_mut_ptr();
+        let info = unsafe { &mut *base.cast::<SystemProcessInfo>() };
+        info.image_name = UnicodeString {
+            length: 2,
+            maximum_length: 2,
+            buffer: base.wrapping_add(20).cast(),
+        };
+        buf[20] = u;
+        parse_snapshot(&buf, 256).unwrap().remove(0).name
+    });
+    assert_ne!(names[0], names[1]);
 }

@@ -87,7 +87,7 @@ impl Sha256Provider {
         Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
     }
 
-    pub fn hash_file(&self, path: &str) -> std::io::Result<String> {
+    pub fn hash_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
         self.hash_reader(File::open(path)?)
     }
 }
@@ -147,4 +147,19 @@ fn pr2b_failed_open_does_not_close() {
     let closes = std::cell::Cell::new(0);
     drop(opened(-1, std::ptr::null_mut(), |_| Fake(&closes)));
     assert_eq!(closes.get(), 0);
+}
+#[test]
+fn pr4b_distinct_wide_files() {
+    use std::os::windows::ffi::OsStringExt;
+    let dir = std::env::temp_dir().join(format!("netattrib-wide-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = dir.join(std::ffi::OsString::from_wide(&[97, 0xd801]));
+    let b = dir.join("a\u{fffd}");
+    std::fs::write(&a, b"one").unwrap();
+    std::fs::write(&b, b"two").unwrap();
+    let provider = Sha256Provider::open().unwrap();
+    let one = provider.hash_file(&a);
+    let two = provider.hash_file(&b);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_ne!(one.unwrap(), two.unwrap());
 }

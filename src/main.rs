@@ -88,7 +88,7 @@ struct Cli {
     /// Mode A: only processes whose image file name matches (glob, case-insensitive,
     /// repeatable; ".exe" optional). Microsoft Word is WINWORD.EXE.
     #[arg(short = 'e', long = "filter-exe", value_name = "NAME")]
-    filter_exe: Vec<String>,
+    filter_exe: Vec<std::ffi::OsString>,
 
     /// Mode A: only this process instance (repeatable). Bound to the instance's creation
     /// time, so a recycled PID never matches.
@@ -98,7 +98,7 @@ struct Cli {
     /// Mode A: only images whose full path matches (glob, case-insensitive, repeatable),
     /// e.g. "*\Microsoft Office\*".
     #[arg(long = "filter-path", value_name = "GLOB")]
-    filter_path: Vec<String>,
+    filter_path: Vec<std::ffi::OsString>,
 
     /// Also include child processes of matched processes.
     #[arg(long)]
@@ -1215,4 +1215,12 @@ fn pr3_loss_units() {
         }),
         (3, 2)
     );
+}
+
+#[test]
+fn pr4b_wide_path_filter() {
+    use std::os::windows::ffi::OsStringExt;
+    let arg = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd800]);
+    let opts = Cli::try_parse_from(["x".into(), "--filter-path".into(), arg.clone()]).unwrap();
+    assert_eq!(std::ffi::OsStr::new(&opts.filter_path[0]), arg);
 }

@@ -666,7 +666,7 @@ mod tests {
             create_time: ct,
             session_id: 1,
             name: name.into(),
-            path: String::new(),
+            path: Default::default(),
             attribution: Attribution::Exact,
             exit_time: None,
         })

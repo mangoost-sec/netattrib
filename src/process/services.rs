@@ -200,7 +200,7 @@ fn pr2a_cli_service_label_requires_instance_spanning_sample() {
             create_time: created,
             session_id: 0,
             name: "svchost.exe".into(),
-            path: String::new(),
+            path: Default::default(),
             attribution: Attribution::Exact,
             exit_time: exit,
         });

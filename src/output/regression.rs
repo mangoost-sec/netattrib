@@ -34,7 +34,7 @@ fn fixture() -> (Arc<Engine>, Receiver<Record>, Arc<Enricher>) {
         create_time: 1,
         session_id: 0,
         name: "app.exe".into(),
-        path: String::new(),
+        path: Default::default(),
         attribution: Attribution::Exact,
         exit_time: None,
     });

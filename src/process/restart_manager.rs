@@ -12,7 +12,7 @@ use windows_sys::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 
-use crate::util::{filetime_to_u64, from_wide, wide, FileTime};
+use crate::util::{filetime_to_u64, from_wide, wide_os, FileTime};
 
 pub struct Holder {
     pub pid: u32,
@@ -84,8 +84,11 @@ fn check(operation: Operation, status: u32) -> Result<(), LookupError> {
     }
 }
 
-pub fn holders(path: &str) -> Result<Vec<Holder>, LookupError> {
-    let path = file_path(path).ok_or(LookupError::InvalidPath)?;
+pub fn holders(path: impl AsRef<Path>) -> Result<Vec<Holder>, LookupError> {
+    let path = path.as_ref();
+    if !path.is_absolute() {
+        return Err(LookupError::InvalidPath);
+    }
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(LookupError::NotAFile),
         // An exclusive open must not prevent us from asking Restart Manager who holds it.
@@ -100,7 +103,7 @@ pub fn holders(path: &str) -> Result<Vec<Holder>, LookupError> {
         RmStartSession(&mut handle, 0, key.as_mut_ptr())
     })?;
     let session = Session(handle);
-    let path = wide(path);
+    let path = wide_os(path.as_os_str());
     check(Operation::RegisterFile, unsafe {
         RmRegisterResources(session.0, 1, &path.as_ptr(), 0, null(), 0, null())
     })?;
